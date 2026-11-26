@@ -1,0 +1,566 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - "**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  PYTHON_VERSION: "3.12"
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Commit checks (run on every commit pushed to any branch)
+  # ---------------------------------------------------------------------------
+  secrets-check:
+    name: Secrets Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Gitleaks
+        run: |
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "/tmp/${archive}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
+          echo "${GITLEAKS_SHA256}  /tmp/${archive}" | sha256sum --check -
+          tar -xzf "/tmp/${archive}" -C /tmp gitleaks
+          sudo install -m 755 /tmp/gitleaks /usr/local/bin/gitleaks
+          rm -f "/tmp/${archive}" /tmp/gitleaks
+          gitleaks version
+
+      - name: Scan commits for secrets
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [ -z "$BEFORE_SHA" ] \
+            || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] \
+            || [ "$BEFORE_SHA" = "$HEAD_SHA" ] \
+            || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            gitleaks git --redact --verbose --exit-code 1 .
+          else
+            gitleaks git --redact --verbose --exit-code 1 --log-opts="${BEFORE_SHA}..${HEAD_SHA}" .
+          fi
+
+  test-student-model:
+    name: Unit Tests (student_model)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: student_model/requirements.txt
+
+      - name: Install student_model dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r student_model/requirements.txt
+
+      - name: Run student_model unit tests
+        run: python -m unittest discover -s student_model/tests -v
+
+  test-study-service:
+    name: Unit Tests (study_service)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            student_model/requirements.txt
+            study_service/requirements.txt
+
+      - name: Install study_service dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r study_service/requirements.txt
+
+      - name: Run study_service unit tests
+        run: python -m unittest discover -s study_service/tests -v
+
+  # ---------------------------------------------------------------------------
+  # Main branch builds, zip artifacts & versioned multi-arch GHCR images
+  # ---------------------------------------------------------------------------
+  build-student-model:
+    name: Build & Publish student_model
+    if: github.ref == 'refs/heads/main'
+    needs:
+      - secrets-check
+      - test-student-model
+      - test-study-service
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: student_model/requirements.txt
+
+      - name: Install student_model dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r student_model/requirements.txt
+
+      - name: Compute student_model version
+        id: meta
+        run: |
+          commit_count=$(git rev-list --count HEAD -- student_model)
+          component_sha=$(git log -n 1 --abbrev=7 --format=%h -- student_model)
+          version="v0.${commit_count}-${component_sha}"
+          repo_sha=$(git rev-parse --short=7 HEAD)
+          owner_lower=$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          image_name="ghcr.io/${owner_lower}/student-model"
+          build_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          echo "commit_count=${commit_count}" >> "$GITHUB_OUTPUT"
+          echo "component_sha=${component_sha}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "repo_sha=${repo_sha}" >> "$GITHUB_OUTPUT"
+          echo "image_name=${image_name}" >> "$GITHUB_OUTPUT"
+          echo "build_date=${build_date}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and validate student_model bundle
+        env:
+          COMPONENT_VERSION: ${{ steps.meta.outputs.version }}
+          COMPONENT_SHA: ${{ steps.meta.outputs.component_sha }}
+          COMPONENT_COMMIT_COUNT: ${{ steps.meta.outputs.commit_count }}
+        run: |
+          python -m compileall -q student_model
+
+          build_dir="build/student_model"
+          stage_root="dist/student-model-artifact/student-model-${COMPONENT_VERSION}"
+          mkdir -p "$build_dir" "$stage_root"
+
+          csv="student_model/datasets/student_exam_performance_copy.csv"
+          python -m student_model.validate "$csv" > "${build_dir}/validation.json"
+          python -m student_model.finalize "$csv" "${build_dir}/validation.json" "${stage_root}/bundle"
+
+          cp student_model/requirements.txt "${stage_root}/requirements.txt"
+
+          python - "$stage_root" <<'PY'
+          import datetime
+          import json
+          import os
+          import platform
+          import sys
+          from pathlib import Path
+
+          stage_root = Path(sys.argv[1])
+          manifest = json.loads((stage_root / "bundle" / "manifest.json").read_text(encoding="utf-8"))
+          metadata = {
+              "component": "student_model",
+              "version": os.environ["COMPONENT_VERSION"],
+              "component_sha": os.environ["COMPONENT_SHA"],
+              "component_commit_count": int(os.environ["COMPONENT_COMMIT_COUNT"]),
+              "repo_sha": os.environ["GITHUB_SHA"],
+              "git_ref": os.environ["GITHUB_REF"],
+              "run_number": int(os.environ["GITHUB_RUN_NUMBER"]),
+              "built_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "python_version": platform.python_version(),
+              "model_version": manifest["model_version"],
+              "dataset_sha256": manifest["dataset_sha256"],
+          }
+          (stage_root / "build_metadata.json").write_text(
+              json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+          (
+            cd "$stage_root"
+            find . -type f ! -name 'SHA256SUMS.txt' -print0 \
+              | sort -z \
+              | xargs -0 sha256sum > SHA256SUMS.txt
+          )
+
+      - name: Upload student_model artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: student-model-${{ steps.meta.outputs.version }}
+          path: dist/student-model-artifact
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build local student-model image for verification
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: student_model/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: student-model:smoke
+          build-args: |
+            COMPONENT_VERSION=${{ steps.meta.outputs.version }}
+            COMPONENT_SHA=${{ steps.meta.outputs.component_sha }}
+            COMPONENT_COMMIT_COUNT=${{ steps.meta.outputs.commit_count }}
+            REPO_SHA=${{ github.sha }}
+            GIT_REF=${{ github.ref }}
+            RUN_NUMBER=${{ github.run_number }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+          cache-from: type=gha,scope=student-model
+          cache-to: type=gha,scope=student-model,mode=max
+
+      - name: Verify student-model container
+        env:
+          COMPONENT_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          smoke_dir="$(mktemp -d)"
+          trap 'sudo rm -rf "${smoke_dir}"' EXIT
+
+          docker run --rm -v "${smoke_dir}:/target" student-model:smoke
+
+          python - "$smoke_dir" <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          target = Path(sys.argv[1])
+          bundle = target / "bundle"
+          expected_files = (
+              "score_pipeline.joblib",
+              "feature_schema.json",
+              "reference.json",
+              "manifest.json",
+              "metrics.json",
+          )
+          for name in expected_files:
+              path = bundle / name
+              assert path.is_file(), f"Missing bundle file: {path}"
+
+          metadata_path = target / "build_metadata.json"
+          assert metadata_path.is_file(), f"Missing {metadata_path}"
+
+          manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+          metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+          assert metadata["version"] == os.environ["COMPONENT_VERSION"], metadata
+          assert metadata["model_version"] == manifest["model_version"], (metadata, manifest)
+
+          with (bundle / "score_pipeline.joblib").open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          assert digest == manifest["model_version"], (digest, manifest["model_version"])
+          print("Verified student-model container bundle:", metadata["version"], digest)
+          PY
+
+      - name: Build and push multi-arch student-model image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: student_model/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_name }}:${{ steps.meta.outputs.version }}
+            ${{ steps.meta.outputs.image_name }}:sha-${{ steps.meta.outputs.repo_sha }}
+            ${{ steps.meta.outputs.image_name }}:main
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.title=student-model
+            org.opencontainers.image.created=${{ steps.meta.outputs.build_date }}
+          build-args: |
+            COMPONENT_VERSION=${{ steps.meta.outputs.version }}
+            COMPONENT_SHA=${{ steps.meta.outputs.component_sha }}
+            COMPONENT_COMMIT_COUNT=${{ steps.meta.outputs.commit_count }}
+            REPO_SHA=${{ github.sha }}
+            GIT_REF=${{ github.ref }}
+            RUN_NUMBER=${{ github.run_number }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+          cache-from: type=gha,scope=student-model
+          cache-to: type=gha,scope=student-model,mode=max
+
+  build-study-service:
+    name: Build & Publish study_service
+    if: github.ref == 'refs/heads/main'
+    needs:
+      - secrets-check
+      - test-student-model
+      - test-study-service
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            student_model/requirements.txt
+            study_service/requirements.txt
+
+      - name: Install study_service dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r study_service/requirements.txt
+
+      - name: Compute study_service version
+        id: meta
+        run: |
+          commit_count=$(git rev-list --count HEAD -- study_service)
+          component_sha=$(git log -n 1 --abbrev=7 --format=%h -- study_service)
+          version="v0.${commit_count}-${component_sha}"
+          repo_sha=$(git rev-parse --short=7 HEAD)
+          owner_lower=$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          image_name="ghcr.io/${owner_lower}/study-service"
+          build_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          echo "commit_count=${commit_count}" >> "$GITHUB_OUTPUT"
+          echo "component_sha=${component_sha}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "repo_sha=${repo_sha}" >> "$GITHUB_OUTPUT"
+          echo "image_name=${image_name}" >> "$GITHUB_OUTPUT"
+          echo "build_date=${build_date}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify study_service package
+        env:
+          COMPONENT_VERSION: ${{ steps.meta.outputs.version }}
+          COMPONENT_SHA: ${{ steps.meta.outputs.component_sha }}
+          COMPONENT_COMMIT_COUNT: ${{ steps.meta.outputs.commit_count }}
+        run: |
+          python -m compileall -q study_service
+
+          stage_root="dist/study-service-artifact/study-service-${COMPONENT_VERSION}"
+          mkdir -p "$stage_root"
+
+          # Stage runtime service package, standalone requirements.txt, and build metadata
+          python - "$stage_root" <<'PY'
+          import datetime
+          import json
+          import os
+          import platform
+          import shutil
+          import sys
+          from pathlib import Path
+
+          stage_root = Path(sys.argv[1])
+
+          shutil.copytree(
+              Path("study_service"),
+              stage_root / "study_service",
+              ignore=shutil.ignore_patterns(
+                  "tests",
+                  "__pycache__",
+                  "*.py[cod]",
+                  "requirements.txt",
+                  "Dockerfile",
+                  ".venv",
+                  ".idea",
+              ),
+          )
+
+          def resolve_requirements(path: Path) -> list[str]:
+              lines: list[str] = []
+              for raw in path.read_text(encoding="utf-8").splitlines():
+                  stripped = raw.strip()
+                  if not stripped or stripped.startswith("#"):
+                      continue
+                  if stripped.startswith("-r "):
+                      ref = (path.parent / stripped[3:].strip()).resolve()
+                      lines.extend(resolve_requirements(ref))
+                  else:
+                      lines.append(stripped)
+              return lines
+
+          resolved = resolve_requirements(Path("study_service/requirements.txt"))
+          (stage_root / "requirements.txt").write_text(
+              "\n".join(resolved) + "\n", encoding="utf-8"
+          )
+
+          metadata = {
+              "component": "study_service",
+              "version": os.environ["COMPONENT_VERSION"],
+              "component_sha": os.environ["COMPONENT_SHA"],
+              "component_commit_count": int(os.environ["COMPONENT_COMMIT_COUNT"]),
+              "repo_sha": os.environ["GITHUB_SHA"],
+              "git_ref": os.environ["GITHUB_REF"],
+              "run_number": int(os.environ["GITHUB_RUN_NUMBER"]),
+              "built_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "python_version": platform.python_version(),
+              "entrypoint": "python -m uvicorn study_service.server:app",
+          }
+          (stage_root / "build_metadata.json").write_text(
+              json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+          # Smoke-test the staged artifact in isolation outside the repository
+          stage_abs="$(cd "$stage_root" && pwd)"
+          (
+            cd /tmp
+            PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$stage_abs" python - <<'PY'
+          import asyncio
+          import httpx
+          from study_service.server import app
+
+          async def smoke_test() -> None:
+              async with app.router.lifespan_context(app):
+                  async with httpx.AsyncClient(
+                      transport=httpx.ASGITransport(app=app),
+                      base_url="http://test",
+                  ) as client:
+                      response = await client.post("/v1/study-check-ins", json={})
+                      assert response.status_code == 200, response.text
+                      body = response.json()
+                      assert body["recommendation"]["action"], body
+
+          asyncio.run(smoke_test())
+          PY
+          )
+
+          (
+            cd "$stage_root"
+            find . -type f ! -name 'SHA256SUMS.txt' -print0 \
+              | sort -z \
+              | xargs -0 sha256sum > SHA256SUMS.txt
+          )
+
+      - name: Upload study_service artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: study-service-${{ steps.meta.outputs.version }}
+          path: dist/study-service-artifact
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build local study-service image for verification
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: study_service/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: study-service:smoke
+          cache-from: type=gha,scope=study-service
+          cache-to: type=gha,scope=study-service,mode=max
+
+      - name: Verify study-service container
+        run: |
+          docker run -d --rm \
+            -p 127.0.0.1:18000:8000 \
+            --name study-service-smoke \
+            study-service:smoke
+          trap 'docker rm -f study-service-smoke >/dev/null 2>&1 || true' EXIT
+
+          python - <<'PY'
+          import json
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          base = "http://127.0.0.1:18000"
+          deadline = time.monotonic() + 30.0
+          while time.monotonic() < deadline:
+              try:
+                  with urllib.request.urlopen(f"{base}/openapi.json", timeout=2) as resp:
+                      if resp.status == 200:
+                          break
+              except (urllib.error.URLError, TimeoutError, ConnectionError):
+                  time.sleep(0.5)
+          else:
+              subprocess.run(["docker", "logs", "study-service-smoke"], check=False)
+              sys.exit("Timed out waiting for study-service container to become ready")
+
+          req = urllib.request.Request(
+              f"{base}/v1/study-check-ins",
+              data=b"{}",
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=5) as resp:
+              assert resp.status == 200, resp.status
+              body = json.loads(resp.read().decode("utf-8"))
+              assert body["recommendation"]["action"], body
+          print("Verified study-service container:", body["recommendation"]["action"])
+          PY
+
+      - name: Build and push multi-arch study-service image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: study_service/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_name }}:${{ steps.meta.outputs.version }}
+            ${{ steps.meta.outputs.image_name }}:sha-${{ steps.meta.outputs.repo_sha }}
+            ${{ steps.meta.outputs.image_name }}:main
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.title=study-service
+            org.opencontainers.image.created=${{ steps.meta.outputs.build_date }}
+          cache-from: type=gha,scope=study-service
+          cache-to: type=gha,scope=study-service,mode=max
