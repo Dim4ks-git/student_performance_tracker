@@ -1,0 +1,22 @@
+services:
+  student-model:
+    image: ghcr.io/${GHCR_OWNER:-dim4ks-git}/student-model:${STUDENT_MODEL_VERSION:-main}
+    volumes:
+      - model_bundle:/target
+    restart: "no"
+
+  study-service:
+    image: ghcr.io/${GHCR_OWNER:-dim4ks-git}/study-service:${STUDY_SERVICE_VERSION:-main}
+    depends_on:
+      student-model:
+        condition: service_completed_successfully
+    environment:
+      STUDY_MODEL_DIR: /model/bundle
+    ports:
+      - "${STUDY_SERVICE_PORT:-8000}:8000"
+    volumes:
+      - model_bundle:/model:ro
+    restart: unless-stopped
+
+volumes:
+  model_bundle:
