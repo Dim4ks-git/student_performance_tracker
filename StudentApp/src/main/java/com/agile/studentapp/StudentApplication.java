@@ -1,24 +1,27 @@
 package com.agile.studentapp;
 
 import javafx.application.Application;
+import javafx.beans.Observable;
+import javafx.beans.binding.Bindings;
+import javafx.beans.binding.BooleanBinding;
+import javafx.beans.value.ObservableObjectValue;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.event.ActionEvent;
 import javafx.event.EventHandler;
-import javafx.geometry.Insets;
 import javafx.scene.control.*;
-import javafx.geometry.Pos;
 import javafx.scene.Scene;
 import javafx.scene.layout.GridPane;
 import javafx.scene.text.Font;
 import javafx.scene.text.FontWeight;
 import javafx.scene.text.Text;
 import javafx.stage.Stage;
+import org.json.simple.JSONObject;
 
-import java.io.BufferedWriter;
 import java.io.IOException;
-import java.io.PrintWriter;
-import java.util.Date;
+import java.text.DecimalFormat;
+
+import static com.agile.studentapp.ExtraFunctions.*;
 
 public class StudentApplication extends Application {
     @Override
@@ -57,131 +60,93 @@ public class StudentApplication extends Application {
         final ComboBox q2box = new ComboBox(q2options);
         grid.add(q2box, 1, 2);
 
-        Label q3 = new Label("What type of School did you attend?");
+        Label q3 = new Label("What score did you receive on your previous exam?");
         grid.add(q3, 0, 3);
 
-        ObservableList<String> q3options =
-                FXCollections.observableArrayList(
-                        "Public",
-                        "Private",
-                        "Charter"
-                );
-        final ComboBox q3box = new ComboBox(q3options);
+        Spinner q3box = new Spinner(0, 100, 50);
+        q3box.setEditable(true);
         grid.add(q3box, 1, 3);
 
-        Label q4 = new Label("How would you describe your family's income?");
+        Label q4 = new Label("What is your attendance percentage?");
         grid.add(q4, 0, 4);
 
-        ObservableList<String> q4options =
-                FXCollections.observableArrayList(
-                        "Low",
-                        "Lower-Middle",
-                        "Middle",
-                        "Upper-Middle",
-                        "Upper"
-                );
-        final ComboBox q4box = new ComboBox(q4options);
+        Spinner q4box = new Spinner(0, 100, 50);
+        q4box.setEditable(true);
         grid.add(q4box, 1, 4);
 
-        Label q5 = new Label("What level of education did your parents have? (Highest Applicable)");
+        Label q5 = new Label("How many hours a day do you study?");
         grid.add(q5, 0, 5);
 
-        ObservableList<String> q5options =
-                FXCollections.observableArrayList(
-                        "Doctorate",
-                        "Masters",
-                        "Bachelors",
-                        "Associate",
-                        "High School",
-                        "(None Apply)"
-                );
-        final ComboBox q5box = new ComboBox(q5options);
+        Spinner q5box = new Spinner(0, 24, 0);
+        q5box.setEditable(true);
         grid.add(q5box, 1, 5);
 
-        Label q6 = new Label("How many hours a day do you study?");
+        Label q6 = new Label("How many practice tests have you completed?");
         grid.add(q6, 0, 6);
 
-        Spinner q6box = new Spinner(0, 24, 0);
+        Spinner q6box = new Spinner(0, 50, 0);
         q6box.setEditable(true);
         grid.add(q6box, 1, 6);
 
-        Label q7 = new Label("What score did you receive on your previous exam?");
+        Label q7 = new Label("How many days do you take to prepare for an exam?");
         grid.add(q7, 0, 7);
 
-        Spinner q7box = new Spinner(0, 100, 50);
+        Spinner q7box = new Spinner(0, 50, 0);
         q7box.setEditable(true);
         grid.add(q7box, 1, 7);
 
-        Label q8 = new Label("What kind of notes do you keep?");
+
+        Label q8 = new Label("How often do you revise for exams?");
         grid.add(q8, 0, 8);
 
         ObservableList<String> q8options =
                 FXCollections.observableArrayList(
-                        "Great notes",
-                        "Good notes",
-                        "Occasional notes",
-                        "Sporadic notes",
-                        "None"
+                        "Daily",
+                        "Weekly",
+                        "Rarely"
                 );
         final ComboBox q8box = new ComboBox(q8options);
         grid.add(q8box, 1, 8);
 
-        Label q9 = new Label("On average, how many hours do you sleep on a school day?");
+        Label q9 = new Label("What is your main method for studying?");
         grid.add(q9, 0, 9);
 
-        Spinner q9box = new Spinner(0, 14, 8);
-        q9box.setEditable(true);
+        ObservableList<String> q9options =
+                FXCollections.observableArrayList(
+                        "Flashcards",
+                        "Group Study",
+                        "Practice Tests",
+                        "Self-Reading",
+                        "Summarizing"
+                );
+        final ComboBox q9box = new ComboBox(q9options);
         grid.add(q9box, 1, 9);
 
-        Label q10 = new Label("How often do you revise for exams?");
+        Label q10 = new Label("What is your main goal?");
         grid.add(q10, 0, 10);
 
         ObservableList<String> q10options =
                 FXCollections.observableArrayList(
-                        "Always revising",
-                        "Several weeks ahead",
-                        "A week ahead",
-                        "Only a day or two ahead",
-                        "I don't"
+                        "Remember Materials",
+                        "Finish Coursework"
                 );
         final ComboBox q10box = new ComboBox(q10options);
         grid.add(q10box, 1, 10);
 
-        Label q11 = new Label("How often do you take breaks when studying?");
+        Label q11 = new Label("What happened the last time you used your technique?");
         grid.add(q11, 0, 11);
 
         ObservableList<String> q11options =
                 FXCollections.observableArrayList(
-                        "Frequently",
-                        "Occasionally",
-                        "Rarely"
+                        "Helped",
+                        "Didn't Help",
+                        "(Didn't Try)"
                 );
         final ComboBox q11box = new ComboBox(q11options);
         grid.add(q11box, 1, 11);
 
-        Label q12 = new Label("Do you have free internet access at home?");
-        grid.add(q12, 0, 12);
 
-        ObservableList<String> q12options =
-                FXCollections.observableArrayList(
-                        "Yes",
-                        "No"
-                );
-        final ComboBox q12box = new ComboBox(q12options);
-        grid.add(q12box, 1, 12);
-
-        Label q13 = new Label("Do you have a private tutor?");
-        grid.add(q13, 0, 13);
-
-        ObservableList<String> q13options =
-                FXCollections.observableArrayList(
-                        "Yes",
-                        "No"
-                );
-        final ComboBox q13box = new ComboBox(q13options);
-        grid.add(q13box, 1, 13);
-
-        // Grid 2: Results screen
+        // SCREEN TWO
 
         GridPane grid2 = new GridPane();
         initGrid(grid2);
@@ -192,74 +157,75 @@ public class StudentApplication extends Application {
         scene2Title.setFont(Font.font("Tahoma", FontWeight.BOLD, 20));
         grid2.add(scene2Title, 0, 0, 2, 1);
 
-        Text subtitle = new Text("AI Analysis of inputted data");
+        Text subtitle = new Text("Predicted exam results:");
         subtitle.setFont(Font.font("Tahoma", FontWeight.NORMAL, 18));
         grid2.add(subtitle, 0, 2, 2, 1);
 
-        Text ai_text = new Text("dummy text until implemented");
-        ai_text.setFont(Font.font("Tahoma", FontWeight.NORMAL, 14));
-        grid2.add(ai_text, 0, 3, 2, 1);
+        Text examPredictText = new Text("ERROR GETTING AI RESPONSE");
+        examPredictText.setFont(Font.font("Tahoma", FontWeight.BOLD, 20));
+        grid2.add(examPredictText, 0, 3, 2, 1);
+
+        Text aiActionText = new Text("ERROR GETTING AI RESPONSE");
+        aiActionText.setFont(Font.font("Tahoma", FontWeight.NORMAL, 16));
+        grid2.add(aiActionText, 0, 5, 2, 1);
+
+        Text aiReasonText = new Text("ERROR GETTING AI RESPONSE");
+        aiReasonText.setFont(Font.font("Tahoma", FontWeight.NORMAL, 16));
+        grid2.add(aiReasonText, 0, 6, 2, 1);
+
+        Text aiFollowupText = new Text("ERROR GETTING AI RESPONSE");
+        aiFollowupText.setFont(Font.font("Tahoma", FontWeight.NORMAL, 16));
+        grid2.add(aiFollowupText, 0, 7, 2, 1);
 
         Button saveButton = new Button("Save to File");
         saveButton.setFont(Font.font("Tahoma", FontWeight.NORMAL, 14));
-        saveButton.setOnAction(new EventHandler<ActionEvent>() {
-            @Override
-            public void handle(ActionEvent event) {
-                PrintWriter fw = null;
-                Date d = new Date();
-                String dateString = d.toString().replaceAll(" ", "_");
-                dateString = dateString.replaceAll(":", "_");
-                try {
-                    fw = new PrintWriter(dateString+".txt");
-                    BufferedWriter bw = new BufferedWriter(fw);
-                    setAnswers(bw, "Age", q1box.getValue().toString());
-                    setAnswers(bw, "Gender", q2box.getValue().toString());
-                    setAnswers(bw, "Family Income", q3box.getValue().toString());
-                    setAnswers(bw, "Parent Education Level", q4box.getValue().toString());
-                    setAnswers(bw, "Parent Degree", q5box.getValue().toString());
-                    setAnswers(bw, "Hours Studied/Day", q6box.getValue().toString());
-                    setAnswers(bw, "Last Exam Score", q7box.getValue().toString());
-                    setAnswers(bw, "Note Quality", q8box.getValue().toString());
-                    setAnswers(bw, "Hours Slept/Day", q9box.getValue().toString());
-                    setAnswers(bw, "Studying for Exams", q10box.getValue().toString());
-                    setAnswers(bw, "Break Frequency", q11box.getValue().toString());
-                    setAnswers(bw, "Internet Access", q12box.getValue().toString());
-                    setAnswers(bw, "Private Tutor", q13box.getValue().toString());
-                    bw.write("AI Ruling: " + ai_text.getText());
-                    bw.close();
-                    fw.close();
-                } catch (IOException e) {
-                    e.printStackTrace();
-                    fw.close();
-                }
-                primaryStage.close();
-            }
+        saveButton.setOnAction(_ -> {
+            writeToFile(q1box, q2box, q3box, q4box, q5box, q6box, q7box, q8box, q9box, q10box, q11box, examPredictText, aiActionText, aiReasonText, aiFollowupText);
+            primaryStage.close();
         });
-        grid2.add(saveButton, 0, 15, 2, 1);
+
+        Button exitButton = new Button("Exit Without Saving");
+        exitButton.setFont(Font.font("Tahoma", FontWeight.NORMAL, 14));
+        exitButton.setOnAction(_ -> primaryStage.close());
+
+        grid2.add(saveButton, 0, 15);
+        grid2.add(exitButton, 1, 15);
 
         Button submitButton = new Button("Submit");
         submitButton.setFont(Font.font("Tahoma", FontWeight.NORMAL, 14));
-        submitButton.setOnAction(new EventHandler<ActionEvent>() {
-            @Override
-            public void handle(ActionEvent event) {
-                primaryStage.setScene(resultScene);
-            }
-        });
-        grid.add(submitButton, 0, 15, 2, 1);
+        submitButton.setOnAction(e -> {
+            JSONObject jsoned = jsonifyResults(q3box, q4box, q5box, q6box, q7box, q8box, q9box, q10box, q11box);
+            JSONObject response = getAI(jsoned);
 
+
+            if (response != null) {
+
+                // Setting predicted exam score
+                double exam_res = Double.parseDouble(response.get("estimated_exam_score").toString());
+                DecimalFormat df = new DecimalFormat("#.##");
+                examPredictText.setText(df.format(exam_res));
+
+                // Setting other AI text
+                JSONObject recommendation = (JSONObject)(response.get("recommendation"));
+                aiActionText.setText("Recommended Action: " + recommendation.get("action").toString());
+                aiReasonText.setText("Reason: " + recommendation.get("reason").toString());
+                aiFollowupText.setText("Follow-up: " + recommendation.get("follow_up").toString());
+            }
+
+            primaryStage.setScene(resultScene);
+        });
+
+
+        // Making the button inactive unless all combo-boxes have been selected.
+        BooleanBinding cond1 = Bindings.isNull(q2box.valueProperty());
+        BooleanBinding cond2 = Bindings.isNull(q8box.valueProperty());
+        BooleanBinding cond3 = Bindings.isNull(q9box.valueProperty());
+        BooleanBinding cond4 = Bindings.isNull(q10box.valueProperty());
+        BooleanBinding cond5 = Bindings.isNull(q11box.valueProperty());
+        BooleanBinding booleanBind = Bindings.or(cond1,cond2).or(cond3).or(cond4).or(cond5);
+        submitButton.disableProperty().bind(booleanBind);
+
+        grid.add(submitButton, 0, 13, 2, 1);
         primaryStage.show();
     }
-
-    private void initGrid(GridPane grid) {
-        grid.setAlignment(Pos.CENTER);
-        grid.setHgap(10);
-        grid.setVgap(10);
-        grid.setPadding(new Insets(25, 25, 25, 25));
-    }
-
-    private void setAnswers(BufferedWriter bw, String description, String answer) throws IOException {
-        bw.write(description + ": " + answer);
-        bw.newLine();
-    }
-
 }
