@@ -1,0 +1,36 @@
+# Version control and CI metadata
+.git/
+.github/
+
+# Python virtual environments, caches, and build artifacts
+.venv/
+venv/
+student_model/.venv/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Training outputs and local secrets/env files
+student_model/runs/
+.env
+.env.*
+
+# Editor, IDE, and agent tooling
+.idea/
+student_model/.idea/
+*.iml
+.DS_Store
+Thumbs.db
+skills/
+student_model/skills/
+.agents/
+.aws/
+.codex/
