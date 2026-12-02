@@ -30,6 +30,9 @@ target/
 # BlueJ files
 *.ctxt
 
+# Local text output
+*.txt
+
 # Mobile Tools for Java (J2ME)
 .mtj.tmp/
 
