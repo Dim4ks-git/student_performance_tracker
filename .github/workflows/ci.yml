@@ -817,5 +817,197 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+  publish-student-app:
+    name: Publish & Verify StudentApp OCI Artifact
+    if: github.ref == 'refs/heads/main'
+    needs:
+      - desktop-inputs
+      - package-student-app-windows
+      - package-student-app-rpm
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.desktop-inputs.outputs.version }}
+    steps:
+      - name: Prepare clean payload directory
+        run: |
+          rm -rf work/payload work/pullback
+          mkdir -p work/payload
+
+      - name: Download desktop inputs artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: desktop-inputs-${{ github.run_id }}
+          path: work/payload
+
+      - name: Download Windows MSI artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: studentapp-windows-${{ github.run_id }}
+          path: work/payload
+
+      - name: Download Fedora RPM artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: studentapp-rpm-${{ github.run_id }}
+          path: work/payload
+
+      - name: Validate payload and generate SHA256SUMS.txt
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          payload = Path("work/payload")
+          version = os.environ["VERSION"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+
+          msi = f"StudentApp-{version}-windows-x64.msi"
+          rpm = f"studentapp-{version}-1.x86_64.rpm"
+          expected = sorted([msi, rpm, "compose.yaml", "build.json"], key=lambda s: s.encode("utf-8"))
+
+          entries = sorted(p.name for p in payload.iterdir())
+          if entries != sorted(expected) or any(not (payload / name).is_file() for name in entries):
+              sys.exit(f"Unexpected payload entries: got {entries}, expected {sorted(expected)}")
+
+          receipt = json.loads((payload / "build.json").read_text(encoding="utf-8"))
+          if receipt.get("schema") != 1:
+              sys.exit(f"Invalid build.json schema: {receipt.get('schema')!r}")
+          if receipt.get("repository") != repo:
+              sys.exit(f"build.json repository mismatch: {receipt.get('repository')!r} != {repo!r}")
+          if receipt.get("repo_sha") != sha:
+              sys.exit(f"build.json repo_sha mismatch: {receipt.get('repo_sha')!r} != {sha!r}")
+          if receipt.get("version") != version:
+              sys.exit(f"build.json version mismatch: {receipt.get('version')!r} != {version!r}")
+          if receipt.get("ci_run_id") != run_id:
+              sys.exit(f"build.json ci_run_id mismatch: {receipt.get('ci_run_id')!r} != {run_id!r}")
+
+          for name in expected:
+              if (payload / name).stat().st_size <= 0:
+                  sys.exit(f"Payload file is empty: {name}")
+
+          proc = subprocess.run(
+              ["sha256sum", *expected],
+              cwd=payload,
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          (payload / "SHA256SUMS.txt").write_text(proc.stdout, encoding="utf-8")
+          print("Validated payload and wrote SHA256SUMS.txt:")
+          print(proc.stdout, end="")
+          PY
+
+      - name: Set up ORAS CLI
+        uses: oras-project/setup-oras@v2.0.4
+        with:
+          version: "1.4.0"
+
+      - name: Log in to GitHub Container Registry with ORAS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GITHUB_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Push, pull back, verify, and tag desktop OCI artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          owner_lower="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          ref="ghcr.io/${owner_lower}/student-app"
+          attempt_tag="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          msi="StudentApp-${VERSION}-windows-x64.msi"
+          rpm="studentapp-${VERSION}-1.x86_64.rpm"
+
+          digest="$(
+            cd work/payload
+            oras push "${ref}:${attempt_tag}" \
+              --artifact-type "application/vnd.student-performance-tracker.desktop.v1" \
+              --annotation "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --annotation "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --format 'go-template={{.digest}}' \
+              "${msi}:application/octet-stream" \
+              "${rpm}:application/x-rpm" \
+              "compose.yaml:application/yaml" \
+              "build.json:application/json" \
+              "SHA256SUMS.txt:text/plain"
+          )"
+
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid pushed digest: ${digest}" >&2
+            exit 1
+          fi
+
+          resolved="$(oras resolve "${ref}:${attempt_tag}")"
+          if [ "$resolved" != "$digest" ]; then
+            echo "Resolved attempt tag digest mismatch: ${resolved} != ${digest}" >&2
+            exit 1
+          fi
+
+          rm -rf work/pullback
+          mkdir -p work/pullback
+          oras pull "${ref}@${digest}" -o work/pullback
+
+          cmp -s work/payload/SHA256SUMS.txt work/pullback/SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          expected = sorted([
+              f"StudentApp-{version}-windows-x64.msi",
+              f"studentapp-{version}-1.x86_64.rpm",
+              "compose.yaml",
+              "build.json",
+              "SHA256SUMS.txt",
+          ])
+          pullback = Path("work/pullback")
+          actual = sorted(p.name for p in pullback.iterdir())
+          if actual != expected or any(not (pullback / name).is_file() for name in actual):
+              sys.exit(f"Pulled-back file list mismatch: got {actual}, expected {expected}")
+          PY
+
+          check_out="$(
+            cd work/pullback
+            sha256sum -c SHA256SUMS.txt
+          )"
+          printf '%s\n' "$check_out"
+          ok_count="$(printf '%s\n' "$check_out" | grep -c ': OK$')"
+          if [ "$ok_count" -ne 4 ]; then
+            echo "Expected 4 OK checksum lines after pull-back, got ${ok_count}" >&2
+            exit 1
+          fi
+
+          oras tag "${ref}@${digest}" "v${VERSION}" "sha-${GITHUB_SHA}"
+
+          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          tagged_main="no (main tip is ${main_sha})"
+          if [ "$main_sha" = "$GITHUB_SHA" ]; then
+            oras tag "${ref}@${digest}" main
+            tagged_main="yes"
+          fi
+
+          {
+            echo "## Desktop OCI Artifact Published"
+            echo ""
+            echo "- **Package:** \`${ref}\`"
+            echo "- **Digest:** \`${ref}@${digest}\`"
+            echo "- **Attempt tag:** \`${attempt_tag}\`"
+            echo "- **Version tags:** \`v${VERSION}\`, \`sha-${GITHUB_SHA}\`"
+            echo "- **Updated \`main\` tag:** ${tagged_main}"
+            echo "- **Pull-back verification:** 4/4 checksums verified"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
 
 
