@@ -404,3 +404,99 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+  # ---------------------------------------------------------------------------
+  # Safe GitHub Release tag, draft resolution, asset upload & publication
+  # ---------------------------------------------------------------------------
+  publish:
+    name: Publish GitHub Release
+    needs: prepare
+    if: github.ref == 'refs/heads/release' && !github.event.deleted
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout promoted commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download staged release files artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-files-${{ github.run_id }}
+          path: work/promote
+
+      - name: Verify target.json commit SHA and version tag
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sha = os.environ["GITHUB_SHA"]
+          target_path = Path("work/promote/target.json")
+          if not target_path.is_file():
+              sys.exit(f"Missing staged target.json: {target_path}")
+          target = json.loads(target_path.read_text(encoding="utf-8"))
+
+          if target.get("sha") != sha:
+              sys.exit(f"target.json sha mismatch: {target.get('sha')!r} != {sha!r}")
+
+          count_raw = subprocess.check_output(
+              ["git", "rev-list", "--first-parent", "--count", sha],
+              text=True,
+          ).strip()
+          count = int(count_raw)
+          if not (1 <= count <= 65535):
+              sys.exit(f"First-parent commit count out of range: {count}")
+
+          expected_tag = f"v1.0.{count}"
+          if target.get("tag") != expected_tag:
+              sys.exit(f"target.json tag mismatch: {target.get('tag')!r} != {expected_tag!r}")
+
+          print(f"Verified target.json: tag={expected_tag}, sha={sha}")
+          PY
+
+      - name: Open draft and publish verified GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          id="$(bash scripts/release/open-draft.sh work/promote/target.json work/promote/notes.md)"
+          if [[ ! "$id" =~ ^[0-9]+$ ]]; then
+            echo "Expected numeric release ID from open-draft.sh, got: ${id}" >&2
+            exit 1
+          fi
+
+          urls="$(python3 scripts/release/finish-release.py \
+            --id "$id" \
+            --target work/promote/target.json \
+            --dir work/promote/public)"
+          printf '%s\n' "$urls"
+
+          url_count="$(printf '%s\n' "$urls" | sed '/^$/d' | wc -l)"
+          if [ "$url_count" -ne 3 ]; then
+            echo "Expected 3 published download URLs, got ${url_count}" >&2
+            exit 1
+          fi
+
+          tag="$(python3 -c 'import json; print(json.load(open("work/promote/target.json", encoding="utf-8"))["tag"])')"
+          {
+            echo "## GitHub Release Published (${tag})"
+            echo ""
+            echo "- **Release ID:** \`${id}\`"
+            echo "- **Commit:** \`${GITHUB_SHA}\`"
+            echo "- **Downloads:**"
+            while IFS= read -r url; do
+              if [ -n "$url" ]; then
+                echo "  - ${url}"
+              fi
+            done <<< "$urls"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
