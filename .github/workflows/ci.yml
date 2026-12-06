@@ -752,4 +752,70 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+  package-student-app-rpm:
+    name: Package & Test StudentApp (Fedora RPM)
+    needs: desktop-inputs
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.desktop-inputs.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Java 25 (x64)
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          architecture: x64
+
+      - name: Download desktop inputs artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: desktop-inputs-${{ github.run_id }}
+          path: work/inputs
+
+      - name: Build Fedora 44 RPM inside build container
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo" \
+            -v "$JAVA_HOME:/jdk:ro" \
+            -w /repo \
+            -e VERSION \
+            -e JAVA_HOME=/jdk \
+            registry.fedoraproject.org/fedora:44 \
+            bash -ec '
+              export PATH="/jdk/bin:${PATH}"
+              dnf -y install \
+                python3 rpm-build binutils file findutils tar gzip unzip which \
+                gtk3 fontconfig dejavu-sans-fonts mesa-libGL libXtst libXxf86vm
+              jpackage --version
+              python3 StudentApp/packaging/stage.py --compose work/inputs/compose.yaml
+              python3 StudentApp/packaging/installer.py --version "$VERSION" --out out/native
+              rpm -qp --qf "%{NAME} %{VERSION} %{RELEASE} %{ARCH}\n" out/native/*.rpm
+            '
+
+      - name: Install and launch-test RPM in clean Fedora 44 container
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo:ro" \
+            -w /repo \
+            registry.fedoraproject.org/fedora:44 \
+            bash -ec 'bash StudentApp/packaging/test-rpm.sh /repo/out/native/*.rpm'
+
+      - name: Upload Fedora RPM artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: studentapp-rpm-${{ github.run_id }}
+          path: out/native/*.rpm
+          overwrite: true
+          retention-days: 90
+          if-no-files-found: error
+
+
 
