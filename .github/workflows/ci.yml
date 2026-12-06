@@ -676,3 +676,80 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+  package-student-app-windows:
+    name: Package & Test StudentApp (Windows MSI)
+    needs: desktop-inputs
+    permissions:
+      contents: read
+    runs-on: windows-2025
+    env:
+      VERSION: ${{ needs.desktop-inputs.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Java 25 (x64)
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          architecture: x64
+
+      - name: Download desktop inputs artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: desktop-inputs-${{ github.run_id }}
+          path: work/inputs
+
+      - name: Configure and verify WiX 3 and JDK 25 jpackage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:WIX) {
+            $wixBin = Join-Path $env:WIX 'bin'
+            if (Test-Path -LiteralPath $wixBin -PathType Container) {
+              $wixBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:PATH = "$wixBin;$env:PATH"
+            }
+          }
+          Get-Command candle.exe, light.exe | Format-Table Name, Source
+          jpackage --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage Windows StudentApp inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python StudentApp/packaging/stage.py --compose work/inputs/compose.yaml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows MSI installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python StudentApp/packaging/installer.py --version $env:VERSION --out out/native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install and launch-test Windows MSI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msis = @(Get-ChildItem -Path 'out/native/*.msi')
+          if ($msis.Count -ne 1) {
+            throw "Expected exactly 1 MSI in out/native, found $($msis.Count)"
+          }
+          ./StudentApp/packaging/test-msi.ps1 -Msi $msis[0].FullName
+
+      - name: Upload Windows MSI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: studentapp-windows-${{ github.run_id }}
+          path: out/native/*.msi
+          overwrite: true
+          retention-days: 90
+          if-no-files-found: error
+
+
