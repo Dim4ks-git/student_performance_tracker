@@ -111,7 +111,7 @@ Cards with satisfied prerequisites can be implemented on a single feature branch
 | 1 (Ready now) | `C04` | Export backend image digests | None | `M .github/workflows/ci.yml` | Workflow diff + main CI `imagetools inspect` | `[x]` |
 | 1 (Ready now) | `C05` | Version, receipt & pinned Compose | None | `C scripts/release/inputs.py` | Local CLI + `docker compose config --images` + negative digest check | `[x]` |
 | 1 (Ready now) | `R02` | Deterministic whole-project ZIP | None (fixture inputs) | `C scripts/release/project_zip.py` | Local twice-run SHA-256 determinism + negative missing-file check | `[x]` |
-| 1 (Ready now) | `R05` | Safe release draft opener | None (mocked `git`/`gh`) | `C scripts/release/open-draft.sh` | Local 5-case mocked PATH test | `[ ]` |
+| 1 (Ready now) | `R05` | Safe release draft opener | None (mocked `git`/`gh`) | `C scripts/release/open-draft.sh` | Local 5-case mocked PATH test | `[x]` |
 | 1 (Ready now) | `R06A` | Pure asset state classifier | None | `C scripts/release/asset_state.py` | Local 8-case matrix check | `[x]` |
 | 2 | `C03` | All-branch JavaFX CI job | `C01`, `C02` | `M .github/workflows/ci.yml` | Feature-branch CI graph + Surefire check | `[x]` |
 | 2 | `C07` | OS-specific staging script | `C01`, `C02` | `C StudentApp/packaging/stage.py` | JDK 25 staging + `jar tf` + JAR/file count check | `[x]` |
@@ -143,6 +143,7 @@ Cards with satisfied prerequisites can be implemented on a single feature branch
 | `C07` | `C StudentApp/packaging/stage.py` | • `python3 StudentApp/packaging/stage.py --compose docker-compose.yml` (Linux x86_64, OpenJDK `25.0.5.0.2`): classifier `linux`, `fx=4` (`javafx-{base,controls,fxml,graphics}-21.0.6-linux.jar`), `lib=4` (incl. `json-simple-1.1.jar`, no test JARs/stubs), `backend/{compose.yaml,README.md}`, `LICENSE`, `StudentApp.jar` (`jar tf` verified `Launcher.class` & `hello-view.fxml`): **PASS**. | • `get_file_problems --filePath StudentApp/packaging/stage.py`: 0 errors. | `PASS` |
 | `R02` | `C scripts/release/project_zip.py` | • Twice-run fixture check at `HEAD` (`1.0.12`): both runs emitted 93 files (88 tracked + 5 `distribution/`) with identical SHA-256 `e8015d54...`: **PASS**.<br>• Negative check (removed RPM payload): failed with payload mismatch error: **PASS**. | • `get_file_problems --filePath scripts/release/project_zip.py`: 0 errors. | `PASS` |
 | `R06A` | `C scripts/release/asset_state.py` | • 8-case matrix check (`draft=True`: `['upload', 'replace_empty', 'keep', 'fail']`; `draft=False`: `['fail', 'fail', 'keep', 'fail']`): **PASS**. | • `get_file_problems --filePath scripts/release/asset_state.py`: 0 errors. | `PASS` |
+| `R05` | `C scripts/release/open-draft.sh` | • `bash -n scripts/release/open-draft.sh`: **PASS**.<br>• Mocked `PATH` (`git`/`gh`) 7-case suite: absent (1 create → `123`), matching draft (0 creates → `456`), matching public (0 creates → `789`), different tag SHA (fail, 0 creates), `gh`/`git` lookup failures (fail, 0 creates), timeout-after-create recovery (1 create → `123`), numeric-only stdout: **PASS**. | • `get_file_problems --filePath scripts/release/open-draft.sh`: 0 errors. | `PASS` |
 
 ---
 
