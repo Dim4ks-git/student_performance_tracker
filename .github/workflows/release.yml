@@ -1,0 +1,255 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - release
+
+permissions:
+  contents: read
+
+concurrency:
+  group: student-performance-release
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Admission & verification of the exact green main CI desktop artifact
+  # ---------------------------------------------------------------------------
+  prepare:
+    name: Prepare Release
+    if: github.ref == 'refs/heads/release' && !github.event.deleted
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout promoted commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Admit green main CI run for exact commit
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          runs_json="$(
+            gh run list \
+              --repo "$GITHUB_REPOSITORY" \
+              --workflow ci.yml \
+              --branch main \
+              --event push \
+              --commit "$GITHUB_SHA" \
+              --status success \
+              --limit 100 \
+              --json databaseId,attempt,headSha,headBranch,event,conclusion,status
+          )"
+
+          RUNS_JSON="$runs_json" python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import sys
+
+          sha = os.environ["GITHUB_SHA"]
+          runs = json.loads(os.environ["RUNS_JSON"])
+          if not isinstance(runs, list):
+              sys.exit("Unexpected gh run list payload; expected JSON array")
+
+          qualifying = [
+              run
+              for run in runs
+              if isinstance(run, dict)
+              and run.get("headSha") == sha
+              and run.get("headBranch") == "main"
+              and run.get("event") == "push"
+              and run.get("status") == "completed"
+              and run.get("conclusion") == "success"
+              and isinstance(run.get("databaseId"), int)
+              and isinstance(run.get("attempt"), int)
+              and run["attempt"] >= 1
+          ]
+
+          if not qualifying:
+              sys.exit(
+                  f"No completed successful main push CI run found for commit {sha}. "
+                  "Wait for green main CI on this exact commit, then rerun the Release workflow."
+              )
+
+          selected = max(qualifying, key=lambda r: r["databaseId"])
+          print(f"run_id={selected['databaseId']}")
+          print(f"attempt={selected['attempt']}")
+          PY
+
+      - name: Set up ORAS CLI
+        uses: oras-project/setup-oras@v2.0.4
+        with:
+          version: "1.4.0"
+
+      - name: Log in to GitHub Container Registry with ORAS
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GITHUB_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Pull and verify desktop OCI artifact by digest
+        id: payload
+        env:
+          MATCHED_RUN_ID: ${{ steps.admit.outputs.run_id }}
+          MATCHED_ATTEMPT: ${{ steps.admit.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          owner_lower="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          ref="ghcr.io/${owner_lower}/student-app"
+          attempt_tag="ci-${MATCHED_RUN_ID}-${MATCHED_ATTEMPT}"
+
+          digest="$(oras resolve "${ref}:${attempt_tag}")"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid resolved desktop digest for ${ref}:${attempt_tag}: ${digest}" >&2
+            exit 1
+          fi
+          desktop_ref="${ref}@${digest}"
+
+          manifest_json="$(oras manifest fetch "${desktop_ref}")"
+          MANIFEST_JSON="$manifest_json" python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          expected_type = "application/vnd.student-performance-tracker.desktop.v1"
+          expected_sha = os.environ["GITHUB_SHA"]
+          manifest = json.loads(os.environ["MANIFEST_JSON"])
+
+          artifact_type = manifest.get("artifactType")
+          if artifact_type != expected_type:
+              sys.exit(f"Unexpected OCI artifactType: {artifact_type!r} != {expected_type!r}")
+
+          annotations = manifest.get("annotations") or {}
+          revision = annotations.get("org.opencontainers.image.revision")
+          if revision != expected_sha:
+              sys.exit(f"OCI manifest revision mismatch: {revision!r} != {expected_sha!r}")
+          PY
+
+          rm -rf work/payload
+          mkdir -p work/payload
+          oras pull "${desktop_ref}" -o work/payload
+
+          DESKTOP_REF="$desktop_ref" OWNER_LOWER="$owner_lower" python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          payload = Path("work/payload")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          matched_run_id = os.environ["MATCHED_RUN_ID"]
+          matched_attempt = os.environ["MATCHED_ATTEMPT"]
+          owner_lower = os.environ["OWNER_LOWER"]
+          desktop_ref = os.environ["DESKTOP_REF"]
+
+          build_path = payload / "build.json"
+          if not build_path.is_file():
+              sys.exit("Missing build.json in pulled desktop payload")
+          receipt = json.loads(build_path.read_text(encoding="utf-8"))
+
+          expected_keys = {
+              "schema",
+              "repository",
+              "repo_sha",
+              "ci_run_id",
+              "version",
+              "model_image",
+              "service_image",
+          }
+          if set(receipt.keys()) != expected_keys:
+              sys.exit(f"Unexpected build.json keys: {sorted(receipt.keys())}")
+          if receipt["schema"] != 1:
+              sys.exit(f"Unsupported build.json schema: {receipt['schema']!r}")
+          if receipt["repository"] != repo:
+              sys.exit(f"build.json repository mismatch: {receipt['repository']!r} != {repo!r}")
+          if receipt["repo_sha"] != sha:
+              sys.exit(f"build.json repo_sha mismatch: {receipt['repo_sha']!r} != {sha!r}")
+          if receipt["ci_run_id"] != matched_run_id:
+              sys.exit(f"build.json ci_run_id mismatch: {receipt['ci_run_id']!r} != {matched_run_id!r}")
+
+          count_raw = subprocess.check_output(
+              ["git", "rev-list", "--first-parent", "--count", sha],
+              text=True,
+          ).strip()
+          count = int(count_raw)
+          if not (1 <= count <= 65535):
+              sys.exit(f"First-parent commit count out of range: {count}")
+          expected_version = f"1.0.{count}"
+          if receipt["version"] != expected_version:
+              sys.exit(f"build.json version mismatch: {receipt['version']!r} != {expected_version!r}")
+
+          model_re = re.compile(rf"^ghcr\.io/{re.escape(owner_lower)}/student-model@sha256:[0-9a-f]{{64}}$")
+          service_re = re.compile(rf"^ghcr\.io/{re.escape(owner_lower)}/study-service@sha256:[0-9a-f]{{64}}$")
+          if not isinstance(receipt["model_image"], str) or not model_re.fullmatch(receipt["model_image"]):
+              sys.exit(f"Invalid model_image ref in build.json: {receipt['model_image']!r}")
+          if not isinstance(receipt["service_image"], str) or not service_re.fullmatch(receipt["service_image"]):
+              sys.exit(f"Invalid service_image ref in build.json: {receipt['service_image']!r}")
+
+          msi_name = f"StudentApp-{expected_version}-windows-x64.msi"
+          rpm_name = f"studentapp-{expected_version}-1.x86_64.rpm"
+          expected_payload_files = sorted([
+              msi_name,
+              rpm_name,
+              "compose.yaml",
+              "build.json",
+              "SHA256SUMS.txt",
+          ])
+          actual_entries = sorted(p.name for p in payload.iterdir())
+          if actual_entries != expected_payload_files or any(not (payload / n).is_file() for n in actual_entries):
+              sys.exit(f"Unexpected payload files: got {actual_entries}, expected {expected_payload_files}")
+
+          expected_sum_files = sorted([msi_name, rpm_name, "compose.yaml", "build.json"])
+          sum_lines = [
+              line
+              for line in (payload / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+              if line.strip()
+          ]
+          if len(sum_lines) != 4:
+              sys.exit(f"Expected 4 checksum entries in SHA256SUMS.txt, found {len(sum_lines)}")
+
+          parsed_names = []
+          line_re = re.compile(r"^[0-9a-f]{64}  ([^\s/]+)$")
+          for line in sum_lines:
+              m = line_re.fullmatch(line)
+              if not m:
+                  sys.exit(f"Malformed SHA256SUMS.txt line: {line!r}")
+              parsed_names.append(m.group(1))
+          if sorted(parsed_names) != expected_sum_files or len(set(parsed_names)) != 4:
+              sys.exit(f"SHA256SUMS.txt entries mismatch: got {parsed_names}, expected {expected_sum_files}")
+
+          check = subprocess.run(
+              ["sha256sum", "-c", "SHA256SUMS.txt"],
+              cwd=payload,
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if check.returncode != 0:
+              sys.exit(f"SHA256SUMS.txt verification failed:\n{check.stdout}\n{check.stderr}")
+          ok_lines = [ln for ln in check.stdout.splitlines() if ln.endswith(": OK")]
+          if len(ok_lines) != 4:
+              sys.exit(f"Expected 4 OK checksum lines, got {len(ok_lines)}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"desktop_ref={desktop_ref}\n")
+              out.write(f"version={expected_version}\n")
+
+          print(f"Matched CI run: {matched_run_id} (attempt {matched_attempt})")
+          print(f"Promoted SHA:   {sha}")
+          print(f"Desktop ref:    {desktop_ref}")
+          print(f"Model ref:      {receipt['model_image']}")
+          print(f"Service ref:    {receipt['service_image']}")
+          PY
