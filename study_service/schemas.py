@@ -50,12 +50,24 @@ class CheckIn(BaseModel):
         return None
 
 
+class MarkEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    mark: Annotated[int, Field(strict=True, ge=0, le=100)]
+    correct_students: Annotated[int, Field(strict=True, ge=0)]
+    predicted_students: Annotated[int, Field(strict=True, ge=0)]
+    source: Literal["held_out_test"]
+
+
 class Recommendation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str
     action: str
     follow_up: str
+    mark_evidence: MarkEvidence | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class StudyResult(BaseModel):
@@ -65,3 +77,53 @@ class StudyResult(BaseModel):
     model_version: str | None
     recommendation: Recommendation
     optional_question: str | None
+
+
+class ClusterAggregate(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    cluster_id: Annotated[int, Field(strict=True, ge=0)]
+    x: Annotated[float, Field(ge=0, le=24)]
+    y: Annotated[float, Field(ge=0, le=100)]
+    students: Annotated[int, Field(strict=True, ge=1)]
+
+
+class ModelClustersResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    model_version: str = Field(min_length=1)
+    x_axis: Literal["study_hours_per_day"]
+    y_axis: Literal["predicted_exam_score"]
+    sample_students: Annotated[int, Field(strict=True, ge=0)]
+    clusters: list[ClusterAggregate]
+    points: list[ClusterAggregate]
+
+
+class LearningCurvePoint(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    training_students: Annotated[int, Field(strict=True, ge=1)]
+    training_mae: Annotated[float, Field(ge=0)]
+    validation_mae: Annotated[float, Field(ge=0)]
+
+
+class ModelLearningCurveResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    model_version: str = Field(min_length=1)
+    metric: Literal["mae"]
+    unit: Literal["marks"]
+    validation_students: Annotated[int, Field(strict=True, ge=0)]
+    points: list[LearningCurvePoint]
+
+
+class AnalyticsUnavailableDetail(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: Literal["model_analytics_unavailable"]
+
+
+class AnalyticsUnavailableResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    detail: AnalyticsUnavailableDetail
