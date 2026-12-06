@@ -636,3 +636,43 @@ jobs:
             org.opencontainers.image.created=${{ steps.meta.outputs.build_date }}
           cache-from: type=gha,scope=study-service
           cache-to: type=gha,scope=study-service,mode=max
+
+  # ---------------------------------------------------------------------------
+  # Main branch desktop inputs, native packaging & GHCR OCI publication
+  # ---------------------------------------------------------------------------
+  desktop-inputs:
+    name: Prepare Desktop Inputs
+    if: github.ref == 'refs/heads/main'
+    needs:
+      - build-student-model
+      - build-study-service
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Generate build receipt and pinned compose
+        id: meta
+        env:
+          MODEL_DIGEST: ${{ needs.build-student-model.outputs.image_digest }}
+          SERVICE_DIGEST: ${{ needs.build-study-service.outputs.image_digest }}
+        run: |
+          python3 scripts/release/inputs.py --out work/inputs
+          version=$(python3 -c 'import json; print(json.load(open("work/inputs/build.json", encoding="utf-8"))["version"])')
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload desktop inputs artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-inputs-${{ github.run_id }}
+          path: work/inputs
+          overwrite: true
+          retention-days: 90
+          if-no-files-found: error
+

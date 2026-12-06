@@ -117,7 +117,7 @@ Cards with satisfied prerequisites can be implemented on a single feature branch
 | 2 | `C07` | OS-specific staging script | `C01`, `C02` | `C StudentApp/packaging/stage.py` | JDK 25 staging + `jar tf` + JAR/file count check | `[ ]` |
 | 2 | `R03` | Backend stack smoke script | `C05` | `C scripts/release/smoke-stack.sh` | Clean Docker host live digests + negative pull/advice-only checks | `[ ]` |
 | 2 | `R06B` | Asset uploader & publisher | `R05`, `R06A` | `C scripts/release/finish-release.py` | Local 4-case fake `gh` test | `[ ]` |
-| 3 | `C06` | `desktop-inputs` CI job | `C03`, `C04`, `C05` | `M .github/workflows/ci.yml` | Main CI artifact & dependency-failure gate | `[ ]` |
+| 3 | `C06` | `desktop-inputs` CI job | `C03`, `C04`, `C05` | `M .github/workflows/ci.yml` | Main CI artifact & dependency-failure gate | `[x]` |
 | 3 | `C08` | Native MSI/RPM builder | `C07` | `C StudentApp/packaging/installer.py` | Native OS build + `rpm -qp` metadata check | `[ ]` |
 | 4 | `C09` | Windows MSI install/launch test | `C08` | `C StudentApp/packaging/test-msi.ps1` | Windows runner install/title/`jvm.dll`/uninstall | `[ ]` |
 | 4 | `C10` | Clean Fedora RPM install/launch test | `C08` | `C StudentApp/packaging/test-rpm.sh` | Clean `fedora:44` container test | `[ ]` |
@@ -139,6 +139,7 @@ Cards with satisfied prerequisites can be implemented on a single feature branch
 | `C03` | `M .github/workflows/ci.yml` (added `test-student-app` on `ubuntu-24.04`; added `test-student-app` to `needs` of `build-student-model` and `build-study-service`) | • Local `bash mvnw -B -ntp clean verify` + Surefire XML verifier script: **PASS** (`testSpinner`, `tests=1`).<br>• Remote GitHub Actions feature-branch run: **NOT RUN** (branch not pushed yet). | • `get_file_problems --filePath .github/workflows/ci.yml`: 0 errors. | `PASS` |
 | `C04` | `M .github/workflows/ci.yml` (`build-student-model` & `build-study-service`: `id: push_image` on final `push: true` steps + `outputs.image_digest`) | • `git diff -- .github/workflows/ci.yml`: **PASS** (both output expressions trace directly to multi-arch `push: true` steps).<br>• Main CI `docker buildx imagetools inspect`: **NOT RUN** (requires merge to `main`). | • `get_file_problems --filePath .github/workflows/ci.yml`: 0 errors. | `PASS` |
 | `C05` | `C scripts/release/inputs.py` | • Positive CLI (`MODEL_DIGEST=sha256:a*64`, `SERVICE_DIGEST=sha256:b*64`, `GITHUB_RUN_ID=7`): emitted valid 7-key `build.json` (`version=1.0.9`) and exact 3-line diff `compose.yaml` preserving all other lines: **PASS**.<br>• Negative CLI (`MODEL_DIGEST=main`): exited 1 before creating output dir: **PASS**.<br>• `docker compose config --images`: **NOT RUN** locally (Homebrew `docker` 29.9.2 lacks `compose` plugin). | • `get_file_problems --filePath scripts/release/inputs.py`: 0 errors. | `PASS` |
+| `C06` | `M .github/workflows/ci.yml` (added `desktop-inputs` job on `ubuntu-24.04`, `needs: [build-student-model, build-study-service]`, `outputs.version`, artifact `desktop-inputs-${{ github.run_id }}`) | • Local fixture simulation of `meta` step: produced exact 2 files (`build.json`, `compose.yaml`) and `version=1.0.10` in `$GITHUB_OUTPUT`: **PASS**.<br>• Live main CI run & failed-dependency Actions graph: **NOT RUN** (requires merge to `main`). | • `get_file_problems --filePath .github/workflows/ci.yml`: 0 errors. | `PASS` |
 
 ---
 
