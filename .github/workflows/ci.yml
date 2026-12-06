@@ -101,6 +101,70 @@ jobs:
       - name: Run study_service unit tests
         run: python -m unittest discover -s study_service/tests -v
 
+  test-student-app:
+    name: Unit Tests (StudentApp)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+          cache-dependency-path: StudentApp/pom.xml
+
+      - name: Install JavaFX headless display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth libgtk-3-0t64
+
+      - name: Build and test StudentApp
+        working-directory: StudentApp
+        run: xvfb-run -a bash mvnw -B -ntp clean verify
+
+      - name: Verify Surefire test report
+        run: |
+          python3 - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          report = Path("StudentApp/target/surefire-reports/TEST-com.agile.studentapp.StudentControllerTest.xml")
+          if not report.is_file():
+              sys.exit(f"Missing Surefire report: {report}")
+
+          suite = ET.parse(report).getroot()
+          tests = int(suite.attrib.get("tests", "0"))
+          failures = int(suite.attrib.get("failures", "0"))
+          errors = int(suite.attrib.get("errors", "0"))
+          skipped = int(suite.attrib.get("skipped", "0"))
+          if tests < 1 or failures != 0 or errors != 0 or skipped != 0:
+              sys.exit(
+                  f"Unexpected suite counts: tests={tests} failures={failures} errors={errors} skipped={skipped}"
+              )
+
+          matches = [
+              tc
+              for tc in suite.findall("testcase")
+              if tc.attrib.get("name") == "testSpinner"
+              and tc.attrib.get("classname") == "com.agile.studentapp.StudentControllerTest"
+          ]
+          if len(matches) != 1:
+              sys.exit(f"Expected exactly 1 testSpinner testcase, found {len(matches)}")
+
+          tc = matches[0]
+          for bad in ("failure", "error", "skipped"):
+              if tc.find(bad) is not None:
+                  sys.exit(f"testSpinner testcase contains <{bad}>")
+
+          print(f"Verified Surefire report: testSpinner passed (tests={tests})")
+          PY
+
   # ---------------------------------------------------------------------------
   # Main branch builds, zip artifacts & versioned multi-arch GHCR images
   # ---------------------------------------------------------------------------
@@ -111,10 +175,13 @@ jobs:
       - secrets-check
       - test-student-model
       - test-study-service
+      - test-student-app
     permissions:
       contents: read
       packages: write
     runs-on: ubuntu-latest
+    outputs:
+      image_digest: ${{ steps.push_image.outputs.digest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -290,6 +357,7 @@ jobs:
           PY
 
       - name: Build and push multi-arch student-model image
+        id: push_image
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -324,10 +392,13 @@ jobs:
       - secrets-check
       - test-student-model
       - test-study-service
+      - test-student-app
     permissions:
       contents: read
       packages: write
     runs-on: ubuntu-latest
+    outputs:
+      image_digest: ${{ steps.push_image.outputs.digest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -546,6 +617,7 @@ jobs:
           PY
 
       - name: Build and push multi-arch study-service image
+        id: push_image
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -564,3 +636,378 @@ jobs:
             org.opencontainers.image.created=${{ steps.meta.outputs.build_date }}
           cache-from: type=gha,scope=study-service
           cache-to: type=gha,scope=study-service,mode=max
+
+  # ---------------------------------------------------------------------------
+  # Main branch desktop inputs, native packaging & GHCR OCI publication
+  # ---------------------------------------------------------------------------
+  desktop-inputs:
+    name: Prepare Desktop Inputs
+    if: github.ref == 'refs/heads/main'
+    needs:
+      - build-student-model
+      - build-study-service
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Generate build receipt and pinned compose
+        id: meta
+        env:
+          MODEL_DIGEST: ${{ needs.build-student-model.outputs.image_digest }}
+          SERVICE_DIGEST: ${{ needs.build-study-service.outputs.image_digest }}
+        run: |
+          python3 scripts/release/inputs.py --out work/inputs
+          version=$(python3 -c 'import json; print(json.load(open("work/inputs/build.json", encoding="utf-8"))["version"])')
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload desktop inputs artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-inputs-${{ github.run_id }}
+          path: work/inputs
+          overwrite: true
+          retention-days: 90
+          if-no-files-found: error
+
+  package-student-app-windows:
+    name: Package & Test StudentApp (Windows MSI)
+    needs: desktop-inputs
+    permissions:
+      contents: read
+    runs-on: windows-2025
+    env:
+      VERSION: ${{ needs.desktop-inputs.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Java 25 (x64)
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          architecture: x64
+
+      - name: Download desktop inputs artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: desktop-inputs-${{ github.run_id }}
+          path: work/inputs
+
+      - name: Configure and verify WiX 3 and JDK 25 jpackage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:WIX) {
+            $wixBin = Join-Path $env:WIX 'bin'
+            if (Test-Path -LiteralPath $wixBin -PathType Container) {
+              $wixBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:PATH = "$wixBin;$env:PATH"
+            }
+          }
+          Get-Command candle.exe, light.exe | Format-Table Name, Source
+          jpackage --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage Windows StudentApp inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python StudentApp/packaging/stage.py --compose work/inputs/compose.yaml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows MSI installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python StudentApp/packaging/installer.py --version $env:VERSION --out out/native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install and launch-test Windows MSI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msis = @(Get-ChildItem -Path 'out/native/*.msi')
+          if ($msis.Count -ne 1) {
+            throw "Expected exactly 1 MSI in out/native, found $($msis.Count)"
+          }
+          ./StudentApp/packaging/test-msi.ps1 -Msi $msis[0].FullName
+
+      - name: Upload Windows MSI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: studentapp-windows-${{ github.run_id }}
+          path: out/native/*.msi
+          overwrite: true
+          retention-days: 90
+          if-no-files-found: error
+
+  package-student-app-rpm:
+    name: Package & Test StudentApp (Fedora RPM)
+    needs: desktop-inputs
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.desktop-inputs.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Java 25 (x64)
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          architecture: x64
+
+      - name: Download desktop inputs artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: desktop-inputs-${{ github.run_id }}
+          path: work/inputs
+
+      - name: Build Fedora 44 RPM inside build container
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo" \
+            -v "$JAVA_HOME:/jdk:ro" \
+            -w /repo \
+            -e VERSION \
+            -e JAVA_HOME=/jdk \
+            registry.fedoraproject.org/fedora:44 \
+            bash -ec '
+              export PATH="/jdk/bin:${PATH}"
+              dnf -y install \
+                python3 rpm-build binutils file findutils tar gzip unzip which \
+                gtk3 fontconfig dejavu-sans-fonts mesa-libGL libXtst libXxf86vm
+              jpackage --version
+              python3 StudentApp/packaging/stage.py --compose work/inputs/compose.yaml
+              python3 StudentApp/packaging/installer.py --version "$VERSION" --out out/native
+              rpm -qp --qf "%{NAME} %{VERSION} %{RELEASE} %{ARCH}\n" out/native/*.rpm
+            '
+
+      - name: Install and launch-test RPM in clean Fedora 44 container
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo:ro" \
+            -w /repo \
+            registry.fedoraproject.org/fedora:44 \
+            bash -ec 'bash StudentApp/packaging/test-rpm.sh /repo/out/native/*.rpm'
+
+      - name: Upload Fedora RPM artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: studentapp-rpm-${{ github.run_id }}
+          path: out/native/*.rpm
+          overwrite: true
+          retention-days: 90
+          if-no-files-found: error
+
+  publish-student-app:
+    name: Publish & Verify StudentApp OCI Artifact
+    if: github.ref == 'refs/heads/main'
+    needs:
+      - desktop-inputs
+      - package-student-app-windows
+      - package-student-app-rpm
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.desktop-inputs.outputs.version }}
+    steps:
+      - name: Prepare clean payload directory
+        run: |
+          rm -rf work/payload work/pullback
+          mkdir -p work/payload
+
+      - name: Download desktop inputs artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: desktop-inputs-${{ github.run_id }}
+          path: work/payload
+
+      - name: Download Windows MSI artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: studentapp-windows-${{ github.run_id }}
+          path: work/payload
+
+      - name: Download Fedora RPM artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: studentapp-rpm-${{ github.run_id }}
+          path: work/payload
+
+      - name: Validate payload and generate SHA256SUMS.txt
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          payload = Path("work/payload")
+          version = os.environ["VERSION"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+
+          msi = f"StudentApp-{version}-windows-x64.msi"
+          rpm = f"studentapp-{version}-1.x86_64.rpm"
+          expected = sorted([msi, rpm, "compose.yaml", "build.json"], key=lambda s: s.encode("utf-8"))
+
+          entries = sorted(p.name for p in payload.iterdir())
+          if entries != sorted(expected) or any(not (payload / name).is_file() for name in entries):
+              sys.exit(f"Unexpected payload entries: got {entries}, expected {sorted(expected)}")
+
+          receipt = json.loads((payload / "build.json").read_text(encoding="utf-8"))
+          if receipt.get("schema") != 1:
+              sys.exit(f"Invalid build.json schema: {receipt.get('schema')!r}")
+          if receipt.get("repository") != repo:
+              sys.exit(f"build.json repository mismatch: {receipt.get('repository')!r} != {repo!r}")
+          if receipt.get("repo_sha") != sha:
+              sys.exit(f"build.json repo_sha mismatch: {receipt.get('repo_sha')!r} != {sha!r}")
+          if receipt.get("version") != version:
+              sys.exit(f"build.json version mismatch: {receipt.get('version')!r} != {version!r}")
+          if receipt.get("ci_run_id") != run_id:
+              sys.exit(f"build.json ci_run_id mismatch: {receipt.get('ci_run_id')!r} != {run_id!r}")
+
+          for name in expected:
+              if (payload / name).stat().st_size <= 0:
+                  sys.exit(f"Payload file is empty: {name}")
+
+          proc = subprocess.run(
+              ["sha256sum", *expected],
+              cwd=payload,
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          (payload / "SHA256SUMS.txt").write_text(proc.stdout, encoding="utf-8")
+          print("Validated payload and wrote SHA256SUMS.txt:")
+          print(proc.stdout, end="")
+          PY
+
+      - name: Set up ORAS CLI
+        uses: oras-project/setup-oras@v2.0.4
+        with:
+          version: "1.4.0"
+
+      - name: Log in to GitHub Container Registry with ORAS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GITHUB_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Push, pull back, verify, and tag desktop OCI artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          owner_lower="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          ref="ghcr.io/${owner_lower}/student-app"
+          attempt_tag="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          msi="StudentApp-${VERSION}-windows-x64.msi"
+          rpm="studentapp-${VERSION}-1.x86_64.rpm"
+
+          digest="$(
+            cd work/payload
+            oras push "${ref}:${attempt_tag}" \
+              --artifact-type "application/vnd.student-performance-tracker.desktop.v1" \
+              --annotation "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --annotation "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --format 'go-template={{.digest}}' \
+              "${msi}:application/octet-stream" \
+              "${rpm}:application/x-rpm" \
+              "compose.yaml:application/yaml" \
+              "build.json:application/json" \
+              "SHA256SUMS.txt:text/plain"
+          )"
+
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid pushed digest: ${digest}" >&2
+            exit 1
+          fi
+
+          resolved="$(oras resolve "${ref}:${attempt_tag}")"
+          if [ "$resolved" != "$digest" ]; then
+            echo "Resolved attempt tag digest mismatch: ${resolved} != ${digest}" >&2
+            exit 1
+          fi
+
+          rm -rf work/pullback
+          mkdir -p work/pullback
+          oras pull "${ref}@${digest}" -o work/pullback
+
+          cmp -s work/payload/SHA256SUMS.txt work/pullback/SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          expected = sorted([
+              f"StudentApp-{version}-windows-x64.msi",
+              f"studentapp-{version}-1.x86_64.rpm",
+              "compose.yaml",
+              "build.json",
+              "SHA256SUMS.txt",
+          ])
+          pullback = Path("work/pullback")
+          actual = sorted(p.name for p in pullback.iterdir())
+          if actual != expected or any(not (pullback / name).is_file() for name in actual):
+              sys.exit(f"Pulled-back file list mismatch: got {actual}, expected {expected}")
+          PY
+
+          check_out="$(
+            cd work/pullback
+            sha256sum -c SHA256SUMS.txt
+          )"
+          printf '%s\n' "$check_out"
+          ok_count="$(printf '%s\n' "$check_out" | grep -c ': OK$')"
+          if [ "$ok_count" -ne 4 ]; then
+            echo "Expected 4 OK checksum lines after pull-back, got ${ok_count}" >&2
+            exit 1
+          fi
+
+          oras tag "${ref}@${digest}" "v${VERSION}" "sha-${GITHUB_SHA}"
+
+          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          tagged_main="no (main tip is ${main_sha})"
+          if [ "$main_sha" = "$GITHUB_SHA" ]; then
+            oras tag "${ref}@${digest}" main
+            tagged_main="yes"
+          fi
+
+          {
+            echo "## Desktop OCI Artifact Published"
+            echo ""
+            echo "- **Package:** \`${ref}\`"
+            echo "- **Digest:** \`${ref}@${digest}\`"
+            echo "- **Attempt tag:** \`${attempt_tag}\`"
+            echo "- **Version tags:** \`v${VERSION}\`, \`sha-${GITHUB_SHA}\`"
+            echo "- **Updated \`main\` tag:** ${tagged_main}"
+            echo "- **Pull-back verification:** 4/4 checksums verified"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
+
+

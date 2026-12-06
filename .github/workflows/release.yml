@@ -1,0 +1,502 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - release
+
+permissions:
+  contents: read
+
+concurrency:
+  group: student-performance-release
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Admission & verification of the exact green main CI desktop artifact
+  # ---------------------------------------------------------------------------
+  prepare:
+    name: Prepare Release
+    if: github.ref == 'refs/heads/release' && !github.event.deleted
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout promoted commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Admit green main CI run for exact commit
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          runs_json="$(
+            gh run list \
+              --repo "$GITHUB_REPOSITORY" \
+              --workflow ci.yml \
+              --branch main \
+              --event push \
+              --commit "$GITHUB_SHA" \
+              --status success \
+              --limit 100 \
+              --json databaseId,attempt,headSha,headBranch,event,conclusion,status
+          )"
+
+          RUNS_JSON="$runs_json" python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import sys
+
+          sha = os.environ["GITHUB_SHA"]
+          runs = json.loads(os.environ["RUNS_JSON"])
+          if not isinstance(runs, list):
+              sys.exit("Unexpected gh run list payload; expected JSON array")
+
+          qualifying = [
+              run
+              for run in runs
+              if isinstance(run, dict)
+              and run.get("headSha") == sha
+              and run.get("headBranch") == "main"
+              and run.get("event") == "push"
+              and run.get("status") == "completed"
+              and run.get("conclusion") == "success"
+              and isinstance(run.get("databaseId"), int)
+              and isinstance(run.get("attempt"), int)
+              and run["attempt"] >= 1
+          ]
+
+          if not qualifying:
+              sys.exit(
+                  f"No completed successful main push CI run found for commit {sha}. "
+                  "Wait for green main CI on this exact commit, then rerun the Release workflow."
+              )
+
+          selected = max(qualifying, key=lambda r: r["databaseId"])
+          print(f"run_id={selected['databaseId']}")
+          print(f"attempt={selected['attempt']}")
+          PY
+
+      - name: Set up ORAS CLI
+        uses: oras-project/setup-oras@v2.0.4
+        with:
+          version: "1.4.0"
+
+      - name: Log in to GitHub Container Registry with ORAS
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GITHUB_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Pull and verify desktop OCI artifact by digest
+        id: payload
+        env:
+          MATCHED_RUN_ID: ${{ steps.admit.outputs.run_id }}
+          MATCHED_ATTEMPT: ${{ steps.admit.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          owner_lower="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          ref="ghcr.io/${owner_lower}/student-app"
+          attempt_tag="ci-${MATCHED_RUN_ID}-${MATCHED_ATTEMPT}"
+
+          digest="$(oras resolve "${ref}:${attempt_tag}")"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid resolved desktop digest for ${ref}:${attempt_tag}: ${digest}" >&2
+            exit 1
+          fi
+          desktop_ref="${ref}@${digest}"
+
+          manifest_json="$(oras manifest fetch "${desktop_ref}")"
+          MANIFEST_JSON="$manifest_json" python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          expected_type = "application/vnd.student-performance-tracker.desktop.v1"
+          expected_sha = os.environ["GITHUB_SHA"]
+          manifest = json.loads(os.environ["MANIFEST_JSON"])
+
+          artifact_type = manifest.get("artifactType")
+          if artifact_type != expected_type:
+              sys.exit(f"Unexpected OCI artifactType: {artifact_type!r} != {expected_type!r}")
+
+          annotations = manifest.get("annotations") or {}
+          revision = annotations.get("org.opencontainers.image.revision")
+          if revision != expected_sha:
+              sys.exit(f"OCI manifest revision mismatch: {revision!r} != {expected_sha!r}")
+          PY
+
+          rm -rf work/payload
+          mkdir -p work/payload
+          oras pull "${desktop_ref}" -o work/payload
+
+          DESKTOP_REF="$desktop_ref" OWNER_LOWER="$owner_lower" python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          payload = Path("work/payload")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          matched_run_id = os.environ["MATCHED_RUN_ID"]
+          matched_attempt = os.environ["MATCHED_ATTEMPT"]
+          owner_lower = os.environ["OWNER_LOWER"]
+          desktop_ref = os.environ["DESKTOP_REF"]
+
+          build_path = payload / "build.json"
+          if not build_path.is_file():
+              sys.exit("Missing build.json in pulled desktop payload")
+          receipt = json.loads(build_path.read_text(encoding="utf-8"))
+
+          expected_keys = {
+              "schema",
+              "repository",
+              "repo_sha",
+              "ci_run_id",
+              "version",
+              "model_image",
+              "service_image",
+          }
+          if set(receipt.keys()) != expected_keys:
+              sys.exit(f"Unexpected build.json keys: {sorted(receipt.keys())}")
+          if receipt["schema"] != 1:
+              sys.exit(f"Unsupported build.json schema: {receipt['schema']!r}")
+          if receipt["repository"] != repo:
+              sys.exit(f"build.json repository mismatch: {receipt['repository']!r} != {repo!r}")
+          if receipt["repo_sha"] != sha:
+              sys.exit(f"build.json repo_sha mismatch: {receipt['repo_sha']!r} != {sha!r}")
+          if receipt["ci_run_id"] != matched_run_id:
+              sys.exit(f"build.json ci_run_id mismatch: {receipt['ci_run_id']!r} != {matched_run_id!r}")
+
+          count_raw = subprocess.check_output(
+              ["git", "rev-list", "--first-parent", "--count", sha],
+              text=True,
+          ).strip()
+          count = int(count_raw)
+          if not (1 <= count <= 65535):
+              sys.exit(f"First-parent commit count out of range: {count}")
+          expected_version = f"1.0.{count}"
+          if receipt["version"] != expected_version:
+              sys.exit(f"build.json version mismatch: {receipt['version']!r} != {expected_version!r}")
+
+          model_re = re.compile(rf"^ghcr\.io/{re.escape(owner_lower)}/student-model@sha256:[0-9a-f]{{64}}$")
+          service_re = re.compile(rf"^ghcr\.io/{re.escape(owner_lower)}/study-service@sha256:[0-9a-f]{{64}}$")
+          if not isinstance(receipt["model_image"], str) or not model_re.fullmatch(receipt["model_image"]):
+              sys.exit(f"Invalid model_image ref in build.json: {receipt['model_image']!r}")
+          if not isinstance(receipt["service_image"], str) or not service_re.fullmatch(receipt["service_image"]):
+              sys.exit(f"Invalid service_image ref in build.json: {receipt['service_image']!r}")
+
+          msi_name = f"StudentApp-{expected_version}-windows-x64.msi"
+          rpm_name = f"studentapp-{expected_version}-1.x86_64.rpm"
+          expected_payload_files = sorted([
+              msi_name,
+              rpm_name,
+              "compose.yaml",
+              "build.json",
+              "SHA256SUMS.txt",
+          ])
+          actual_entries = sorted(p.name for p in payload.iterdir())
+          if actual_entries != expected_payload_files or any(not (payload / n).is_file() for n in actual_entries):
+              sys.exit(f"Unexpected payload files: got {actual_entries}, expected {expected_payload_files}")
+
+          expected_sum_files = sorted([msi_name, rpm_name, "compose.yaml", "build.json"])
+          sum_lines = [
+              line
+              for line in (payload / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+              if line.strip()
+          ]
+          if len(sum_lines) != 4:
+              sys.exit(f"Expected 4 checksum entries in SHA256SUMS.txt, found {len(sum_lines)}")
+
+          parsed_names = []
+          line_re = re.compile(r"^[0-9a-f]{64}  ([^\s/]+)$")
+          for line in sum_lines:
+              m = line_re.fullmatch(line)
+              if not m:
+                  sys.exit(f"Malformed SHA256SUMS.txt line: {line!r}")
+              parsed_names.append(m.group(1))
+          if sorted(parsed_names) != expected_sum_files or len(set(parsed_names)) != 4:
+              sys.exit(f"SHA256SUMS.txt entries mismatch: got {parsed_names}, expected {expected_sum_files}")
+
+          check = subprocess.run(
+              ["sha256sum", "-c", "SHA256SUMS.txt"],
+              cwd=payload,
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if check.returncode != 0:
+              sys.exit(f"SHA256SUMS.txt verification failed:\n{check.stdout}\n{check.stderr}")
+          ok_lines = [ln for ln in check.stdout.splitlines() if ln.endswith(": OK")]
+          if len(ok_lines) != 4:
+              sys.exit(f"Expected 4 OK checksum lines, got {len(ok_lines)}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"desktop_ref={desktop_ref}\n")
+              out.write(f"version={expected_version}\n")
+
+          print(f"Matched CI run: {matched_run_id} (attempt {matched_attempt})")
+          print(f"Promoted SHA:   {sha}")
+          print(f"Desktop ref:    {desktop_ref}")
+          print(f"Model ref:      {receipt['model_image']}")
+          print(f"Service ref:    {receipt['service_image']}")
+          PY
+
+      - name: Smoke-test released backend Compose stack
+        run: bash scripts/release/smoke-stack.sh work/payload
+
+      - name: Assemble deterministic whole-project ZIP and stage release files
+        env:
+          VERSION: ${{ steps.payload.outputs.version }}
+          DESKTOP_REF: ${{ steps.payload.outputs.desktop_ref }}
+          MATCHED_RUN_ID: ${{ steps.admit.outputs.run_id }}
+          MATCHED_ATTEMPT: ${{ steps.admit.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          rm -rf work/promote
+          mkdir -p work/promote/public
+
+          python3 scripts/release/project_zip.py \
+            --sha "$GITHUB_SHA" \
+            --payload work/payload \
+            --out work/promote/public
+
+          msi="StudentApp-${VERSION}-windows-x64.msi"
+          rpm="studentapp-${VERSION}-1.x86_64.rpm"
+          cp "work/payload/${msi}" "work/promote/public/${msi}"
+          cp "work/payload/${rpm}" "work/promote/public/${rpm}"
+
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          version = os.environ["VERSION"]
+          tag = f"v{version}"
+          desktop_ref = os.environ["DESKTOP_REF"]
+          run_id = os.environ["MATCHED_RUN_ID"]
+          attempt = os.environ["MATCHED_ATTEMPT"]
+
+          payload_dir = Path("work/payload")
+          promote_dir = Path("work/promote")
+          public_dir = promote_dir / "public"
+
+          msi_name = f"StudentApp-{version}-windows-x64.msi"
+          rpm_name = f"studentapp-{version}-1.x86_64.rpm"
+          zip_name = f"student-performance-tracker-{version}.zip"
+          expected_names = [msi_name, rpm_name, zip_name]
+
+          actual_names = sorted(p.name for p in public_dir.iterdir())
+          if actual_names != sorted(expected_names) or any(not (public_dir / n).is_file() for n in actual_names):
+              sys.exit(f"Unexpected public directory contents: got {actual_names}, expected {sorted(expected_names)}")
+
+          receipt = json.loads((payload_dir / "build.json").read_text(encoding="utf-8"))
+          ghcr_sums: dict[str, str] = {}
+          for line in (payload_dir / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              digest_hex, fname = line.split("  ", 1)
+              ghcr_sums[fname] = f"sha256:{digest_hex}"
+
+          assets_map: dict[str, str] = {}
+          sizes_map: dict[str, int] = {}
+          for name in expected_names:
+              path = public_dir / name
+              size = path.stat().st_size
+              if size <= 0:
+                  sys.exit(f"Staged public asset is empty: {name}")
+              with path.open("rb") as fh:
+                  digest = "sha256:" + hashlib.file_digest(fh, "sha256").hexdigest()
+              assets_map[name] = digest
+              sizes_map[name] = size
+
+          for native_name in (msi_name, rpm_name):
+              if assets_map[native_name] != ghcr_sums.get(native_name):
+                  sys.exit(
+                      f"Staged {native_name} hash {assets_map[native_name]} does not match "
+                      f"GHCR SHA256SUMS.txt {ghcr_sums.get(native_name)}"
+                  )
+
+          target = {
+              "tag": tag,
+              "sha": sha,
+              "desktop": desktop_ref,
+              "assets": assets_map,
+          }
+          (promote_dir / "target.json").write_text(
+              json.dumps(target, indent=2) + "\n",
+              encoding="utf-8",
+          )
+
+          base_dl = f"https://github.com/{repo}/releases/download/{tag}"
+          readme_url = f"https://github.com/{repo}/blob/{sha}/README.md"
+          ci_run_url = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}"
+          marker = f"<!-- student-performance-tracker sha={sha} desktop={desktop_ref} -->"
+
+          notes = "\n".join([
+              marker,
+              "",
+              f"## Student Performance Tracker {tag}",
+              "",
+              "### Downloads",
+              "",
+              f"- **Windows x64 installer (MSI):** [{msi_name}]({base_dl}/{msi_name}) ({sizes_map[msi_name]} bytes)",
+              f"- **Fedora Linux x86_64 package (RPM):** [{rpm_name}]({base_dl}/{rpm_name}) ({sizes_map[rpm_name]} bytes)",
+              f"- **Whole-project archive (ZIP):** [{zip_name}]({base_dl}/{zip_name}) ({sizes_map[zip_name]} bytes)",
+              "",
+              "### Installation",
+              "",
+              "- **Windows x64 (MSI):** Double-click the downloaded `.msi` installer and open **StudentApp** from the Start Menu.",
+              f"- **Fedora Linux x86_64 (RPM):** Run `sudo dnf install ./{rpm_name}` and open **StudentApp** from your application menu.",
+              "- **Whole-project ZIP:** Extract the archive and start the matching backend from the extracted project root:",
+              "  ```bash",
+              "  docker compose -p student-performance-tracker -f distribution/compose.yaml up -d",
+              "  ```",
+              f"- For standalone MSI/RPM backend startup and shutdown commands, see [README.md]({readme_url}).",
+              "",
+              "### SHA-256 Checksums",
+              "",
+              "```text",
+              f"{assets_map[msi_name].split(':', 1)[1]}  {msi_name}",
+              f"{assets_map[rpm_name].split(':', 1)[1]}  {rpm_name}",
+              f"{assets_map[zip_name].split(':', 1)[1]}  {zip_name}",
+              "```",
+              "",
+              "### Build Provenance",
+              "",
+              f"- **Commit:** `{sha}`",
+              f"- **Verified `main` CI run:** {ci_run_url}",
+              f"- **Desktop OCI package:** `{desktop_ref}`",
+              f"- **Model image:** `{receipt['model_image']}`",
+              f"- **Study service image:** `{receipt['service_image']}`",
+              "",
+          ])
+          (promote_dir / "notes.md").write_text(notes, encoding="utf-8")
+
+          print("Staged release assets:")
+          for name in expected_names:
+              print(f"  {name}: {sizes_map[name]} bytes, {assets_map[name]}")
+          PY
+
+      - name: Upload staged release files artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-files-${{ github.run_id }}
+          path: work/promote
+          overwrite: true
+          retention-days: 90
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Safe GitHub Release tag, draft resolution, asset upload & publication
+  # ---------------------------------------------------------------------------
+  publish:
+    name: Publish GitHub Release
+    needs: prepare
+    if: github.ref == 'refs/heads/release' && !github.event.deleted
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout promoted commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download staged release files artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-files-${{ github.run_id }}
+          path: work/promote
+
+      - name: Verify target.json commit SHA and version tag
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sha = os.environ["GITHUB_SHA"]
+          target_path = Path("work/promote/target.json")
+          if not target_path.is_file():
+              sys.exit(f"Missing staged target.json: {target_path}")
+          target = json.loads(target_path.read_text(encoding="utf-8"))
+
+          if target.get("sha") != sha:
+              sys.exit(f"target.json sha mismatch: {target.get('sha')!r} != {sha!r}")
+
+          count_raw = subprocess.check_output(
+              ["git", "rev-list", "--first-parent", "--count", sha],
+              text=True,
+          ).strip()
+          count = int(count_raw)
+          if not (1 <= count <= 65535):
+              sys.exit(f"First-parent commit count out of range: {count}")
+
+          expected_tag = f"v1.0.{count}"
+          if target.get("tag") != expected_tag:
+              sys.exit(f"target.json tag mismatch: {target.get('tag')!r} != {expected_tag!r}")
+
+          print(f"Verified target.json: tag={expected_tag}, sha={sha}")
+          PY
+
+      - name: Open draft and publish verified GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          id="$(bash scripts/release/open-draft.sh work/promote/target.json work/promote/notes.md)"
+          if [[ ! "$id" =~ ^[0-9]+$ ]]; then
+            echo "Expected numeric release ID from open-draft.sh, got: ${id}" >&2
+            exit 1
+          fi
+
+          urls="$(python3 scripts/release/finish-release.py \
+            --id "$id" \
+            --target work/promote/target.json \
+            --dir work/promote/public)"
+          printf '%s\n' "$urls"
+
+          url_count="$(printf '%s\n' "$urls" | sed '/^$/d' | wc -l)"
+          if [ "$url_count" -ne 3 ]; then
+            echo "Expected 3 published download URLs, got ${url_count}" >&2
+            exit 1
+          fi
+
+          tag="$(python3 -c 'import json; print(json.load(open("work/promote/target.json", encoding="utf-8"))["tag"])')"
+          {
+            echo "## GitHub Release Published (${tag})"
+            echo ""
+            echo "- **Release ID:** \`${id}\`"
+            echo "- **Commit:** \`${GITHUB_SHA}\`"
+            echo "- **Downloads:**"
+            while IFS= read -r url; do
+              if [ -n "$url" ]; then
+                echo "  - ${url}"
+              fi
+            done <<< "$urls"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
