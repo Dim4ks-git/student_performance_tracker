@@ -116,7 +116,7 @@ Cards with satisfied prerequisites can be implemented on a single feature branch
 | 2 | `C03` | All-branch JavaFX CI job | `C01`, `C02` | `M .github/workflows/ci.yml` | Feature-branch CI graph + Surefire check | `[x]` |
 | 2 | `C07` | OS-specific staging script | `C01`, `C02` | `C StudentApp/packaging/stage.py` | JDK 25 staging + `jar tf` + JAR/file count check | `[x]` |
 | 2 | `R03` | Backend stack smoke script | `C05` | `C scripts/release/smoke-stack.sh` | Clean Docker host live digests + negative pull/advice-only checks | `[ ]` |
-| 2 | `R06B` | Asset uploader & publisher | `R05`, `R06A` | `C scripts/release/finish-release.py` | Local 4-case fake `gh` test | `[ ]` |
+| 2 | `R06B` | Asset uploader & publisher | `R05`, `R06A` | `C scripts/release/finish-release.py` | Local 4-case fake `gh` test | `[x]` |
 | 3 | `C06` | `desktop-inputs` CI job | `C03`, `C04`, `C05` | `M .github/workflows/ci.yml` | Main CI artifact & dependency-failure gate | `[x]` |
 | 3 | `C08` | Native MSI/RPM builder | `C07` | `C StudentApp/packaging/installer.py` | Native OS build + `rpm -qp` metadata check | `[ ]` |
 | 4 | `C09` | Windows MSI install/launch test | `C08` | `C StudentApp/packaging/test-msi.ps1` | Windows runner install/title/`jvm.dll`/uninstall | `[ ]` |
@@ -144,6 +144,7 @@ Cards with satisfied prerequisites can be implemented on a single feature branch
 | `R02` | `C scripts/release/project_zip.py` | • Twice-run fixture check at `HEAD` (`1.0.12`): both runs emitted 93 files (88 tracked + 5 `distribution/`) with identical SHA-256 `e8015d54...`: **PASS**.<br>• Negative check (removed RPM payload): failed with payload mismatch error: **PASS**. | • `get_file_problems --filePath scripts/release/project_zip.py`: 0 errors. | `PASS` |
 | `R06A` | `C scripts/release/asset_state.py` | • 8-case matrix check (`draft=True`: `['upload', 'replace_empty', 'keep', 'fail']`; `draft=False`: `['fail', 'fail', 'keep', 'fail']`): **PASS**. | • `get_file_problems --filePath scripts/release/asset_state.py`: 0 errors. | `PASS` |
 | `R05` | `C scripts/release/open-draft.sh` | • `bash -n scripts/release/open-draft.sh`: **PASS**.<br>• Mocked `PATH` (`git`/`gh`) 7-case suite: absent (1 create → `123`), matching draft (0 creates → `456`), matching public (0 creates → `789`), different tag SHA (fail, 0 creates), `gh`/`git` lookup failures (fail, 0 creates), timeout-after-create recovery (1 create → `123`), numeric-only stdout: **PASS**. | • `get_file_problems --filePath scripts/release/open-draft.sh`: 0 errors. | `PASS` |
+| `R06B` | `C scripts/release/finish-release.py` | • 5-case fake `gh` suite: restart after 1 upload (2 uploads, 1 PATCH `make_latest=true`), remote-ok timeout (0 extra uploads, 1 PATCH `make_latest=false`), bad public digest (fail, 0 writes), matching public (0 writes, 3 URLs), draft 0-byte `starter` placeholder (1 delete + 1 upload + 1 PATCH): **PASS**. | • `get_file_problems --filePath scripts/release/finish-release.py`: 0 errors. | `PASS` |
 
 ---
 
