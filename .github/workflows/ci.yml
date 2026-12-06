@@ -101,6 +101,70 @@ jobs:
       - name: Run study_service unit tests
         run: python -m unittest discover -s study_service/tests -v
 
+  test-student-app:
+    name: Unit Tests (StudentApp)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+          cache-dependency-path: StudentApp/pom.xml
+
+      - name: Install JavaFX headless display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth libgtk-3-0t64
+
+      - name: Build and test StudentApp
+        working-directory: StudentApp
+        run: xvfb-run -a bash mvnw -B -ntp clean verify
+
+      - name: Verify Surefire test report
+        run: |
+          python3 - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          report = Path("StudentApp/target/surefire-reports/TEST-com.agile.studentapp.StudentControllerTest.xml")
+          if not report.is_file():
+              sys.exit(f"Missing Surefire report: {report}")
+
+          suite = ET.parse(report).getroot()
+          tests = int(suite.attrib.get("tests", "0"))
+          failures = int(suite.attrib.get("failures", "0"))
+          errors = int(suite.attrib.get("errors", "0"))
+          skipped = int(suite.attrib.get("skipped", "0"))
+          if tests < 1 or failures != 0 or errors != 0 or skipped != 0:
+              sys.exit(
+                  f"Unexpected suite counts: tests={tests} failures={failures} errors={errors} skipped={skipped}"
+              )
+
+          matches = [
+              tc
+              for tc in suite.findall("testcase")
+              if tc.attrib.get("name") == "testSpinner"
+              and tc.attrib.get("classname") == "com.agile.studentapp.StudentControllerTest"
+          ]
+          if len(matches) != 1:
+              sys.exit(f"Expected exactly 1 testSpinner testcase, found {len(matches)}")
+
+          tc = matches[0]
+          for bad in ("failure", "error", "skipped"):
+              if tc.find(bad) is not None:
+                  sys.exit(f"testSpinner testcase contains <{bad}>")
+
+          print(f"Verified Surefire report: testSpinner passed (tests={tests})")
+          PY
+
   # ---------------------------------------------------------------------------
   # Main branch builds, zip artifacts & versioned multi-arch GHCR images
   # ---------------------------------------------------------------------------
@@ -111,6 +175,7 @@ jobs:
       - secrets-check
       - test-student-model
       - test-study-service
+      - test-student-app
     permissions:
       contents: read
       packages: write
@@ -324,6 +389,7 @@ jobs:
       - secrets-check
       - test-student-model
       - test-study-service
+      - test-student-app
     permissions:
       contents: read
       packages: write
