@@ -180,6 +180,8 @@ jobs:
       contents: read
       packages: write
     runs-on: ubuntu-latest
+    outputs:
+      image_digest: ${{ steps.push_image.outputs.digest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -355,6 +357,7 @@ jobs:
           PY
 
       - name: Build and push multi-arch student-model image
+        id: push_image
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -394,6 +397,8 @@ jobs:
       contents: read
       packages: write
     runs-on: ubuntu-latest
+    outputs:
+      image_digest: ${{ steps.push_image.outputs.digest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -612,6 +617,7 @@ jobs:
           PY
 
       - name: Build and push multi-arch study-service image
+        id: push_image
         uses: docker/build-push-action@v7
         with:
           context: .
