@@ -273,9 +273,111 @@ while time.monotonic() < deadline:
                         f"Response assertion failed: recommendation.{field} must be a nonempty string, got {val!r}"
                     )
 
+            mark_evidence = recommendation.get("mark_evidence")
+            if not isinstance(mark_evidence, dict):
+                sys.exit(
+                    f"Response assertion failed: recommendation.mark_evidence must be a JSON object, got {mark_evidence!r}"
+                )
+            ev_mark = mark_evidence.get("mark")
+            ev_correct = mark_evidence.get("correct_students")
+            ev_predicted = mark_evidence.get("predicted_students")
+            if (
+                isinstance(ev_mark, bool)
+                or not isinstance(ev_mark, int)
+                or not (0 <= ev_mark <= 100)
+                or isinstance(ev_correct, bool)
+                or not isinstance(ev_correct, int)
+                or ev_correct < 0
+                or isinstance(ev_predicted, bool)
+                or not isinstance(ev_predicted, int)
+                or ev_predicted < ev_correct
+                or mark_evidence.get("source") != "held_out_test"
+            ):
+                sys.exit(
+                    f"Response assertion failed: invalid recommendation.mark_evidence: {mark_evidence!r}"
+                )
+
+            def get_json(endpoint: str) -> dict:
+                get_req = urllib.request.Request(endpoint, method="GET")
+                try:
+                    with opener.open(get_req, timeout=req_timeout) as get_resp:
+                        if get_resp.status != 200:
+                            sys.exit(f"GET {endpoint} failed with HTTP {get_resp.status}")
+                        parsed = json.loads(get_resp.read().decode("utf-8"))
+                except Exception as exc:
+                    sys.exit(f"GET {endpoint} failed: {exc}")
+                if not isinstance(parsed, dict):
+                    sys.exit(
+                        f"GET {endpoint} expected JSON object, got {type(parsed).__name__}"
+                    )
+                return parsed
+
+            clusters = get_json("http://127.0.0.1:8000/v1/model/clusters")
+            if clusters.get("model_version") != model_version:
+                sys.exit(
+                    f"Clusters model_version mismatch: got {clusters.get('model_version')!r}, expected {model_version!r}"
+                )
+            if (
+                clusters.get("x_axis") != "study_hours_per_day"
+                or clusters.get("y_axis") != "predicted_exam_score"
+                or isinstance(clusters.get("sample_students"), bool)
+                or not isinstance(clusters.get("sample_students"), int)
+                or clusters["sample_students"] <= 0
+                or not isinstance(clusters.get("clusters"), list)
+                or not clusters["clusters"]
+                or not isinstance(clusters.get("points"), list)
+                or not clusters["points"]
+            ):
+                sys.exit(f"Invalid clusters payload: {clusters!r}")
+            cluster_totals = {c["cluster_id"]: c["students"] for c in clusters["clusters"]}
+            if sum(cluster_totals.values()) != clusters["sample_students"]:
+                sys.exit("Clusters student counts do not sum to sample_students")
+            point_totals = {cid: 0 for cid in cluster_totals}
+            for pt in clusters["points"]:
+                point_totals[pt["cluster_id"]] = point_totals.get(pt["cluster_id"], 0) + pt["students"]
+            if point_totals != cluster_totals:
+                sys.exit("Clusters point counts do not match centroid student counts")
+
+            curve = get_json("http://127.0.0.1:8000/v1/model/learning-curve")
+            if curve.get("model_version") != model_version:
+                sys.exit(
+                    f"Learning curve model_version mismatch: got {curve.get('model_version')!r}, expected {model_version!r}"
+                )
+            curve_points = curve.get("points")
+            if (
+                curve.get("metric") != "mae"
+                or curve.get("unit") != "marks"
+                or isinstance(curve.get("validation_students"), bool)
+                or not isinstance(curve.get("validation_students"), int)
+                or curve["validation_students"] <= 0
+                or not isinstance(curve_points, list)
+                or not curve_points
+            ):
+                sys.exit(f"Invalid learning curve payload: {curve!r}")
+            prev_n = 0
+            for pt in curve_points:
+                n = pt.get("training_students")
+                t_mae = pt.get("training_mae")
+                v_mae = pt.get("validation_mae")
+                if (
+                    isinstance(n, bool)
+                    or not isinstance(n, int)
+                    or n <= prev_n
+                    or isinstance(t_mae, bool)
+                    or not isinstance(t_mae, (int, float))
+                    or not math.isfinite(t_mae)
+                    or isinstance(v_mae, bool)
+                    or not isinstance(v_mae, (int, float))
+                    or not math.isfinite(v_mae)
+                ):
+                    sys.exit(f"Invalid learning curve point: {pt!r}")
+                prev_n = n
+
             print(
                 f"Smoke check passed: HTTP 200, estimated_exam_score={score}, "
-                f"model_version={model_version!r}, recommendation fields verified"
+                f"model_version={model_version!r}, mark_evidence={ev_correct}/{ev_predicted}@{ev_mark}, "
+                f"clusters={len(clusters['clusters'])} ({clusters['sample_students']} students), "
+                f"learning_curve_points={len(curve_points)}"
             )
             sys.exit(0)
 

@@ -62,14 +62,46 @@ class PublishTests(unittest.TestCase):
         self.assertAlmostEqual(reference["expected"], 75.31515166, delta=1e-6)
         self.assertTrue(hasattr(joblib.load(self.output / "score_pipeline.joblib"), "predict"))
 
+        analytics = metrics["analytics_v1"]
+        self.assertEqual(analytics["schema_version"], 1)
+        self.assertEqual(analytics["model_version"], manifest["model_version"])
+        self.assertEqual(analytics["dataset_sha256"], manifest["dataset_sha256"])
+
+        clusters = analytics["clusters"]
+        self.assertEqual(clusters["model_version"], manifest["model_version"])
+        self.assertEqual(clusters["x_axis"], "study_hours_per_day")
+        self.assertEqual(clusters["y_axis"], "predicted_exam_score")
+        self.assertEqual(clusters["sample_students"], 2000)
+        self.assertEqual(len(clusters["clusters"]), 3)
+        self.assertEqual(
+            sum(c["students"] for c in clusters["clusters"]), clusters["sample_students"]
+        )
+
+        curve = analytics["learning_curve"]
+        self.assertEqual(curve["model_version"], manifest["model_version"])
+        self.assertEqual(curve["metric"], "mae")
+        self.assertEqual(curve["unit"], "marks")
+        self.assertEqual(curve["validation_students"], 20000)
+        self.assertEqual(
+            [pt["training_students"] for pt in curve["points"]],
+            [6000, 15000, 30000, 60000],
+        )
+
+        evidence = analytics["mark_evidence"]
+        self.assertEqual(evidence["source"], "held_out_test")
+        self.assertEqual(len(evidence["buckets"]), 101)
+        self.assertEqual(
+            sum(bucket["predicted_students"] for bucket in evidence["buckets"]), 20000
+        )
+
     def test_last_writer_failure_removes_staging_and_leaves_output_absent(self):
-        def fail_after_writing(bundle, receipt, test_metrics, slices):
+        def fail_after_writing(bundle, receipt, test_metrics, slices, *args, **kwargs):
             self.assertEqual(bundle.parent.parent, self.parent)
             self.assertFalse(self.output.exists())
             self.assertEqual({path.name for path in bundle.iterdir()}, {
                 "score_pipeline.joblib", "feature_schema.json", "reference.json", "manifest.json",
             })
-            real_write_metrics(bundle, receipt, test_metrics, slices)
+            real_write_metrics(bundle, receipt, test_metrics, slices, *args, **kwargs)
             raise OSError("metrics write failed")
 
         real_write_metrics = finalize.write_metrics
