@@ -253,3 +253,154 @@ jobs:
           print(f"Model ref:      {receipt['model_image']}")
           print(f"Service ref:    {receipt['service_image']}")
           PY
+
+      - name: Smoke-test released backend Compose stack
+        run: bash scripts/release/smoke-stack.sh work/payload
+
+      - name: Assemble deterministic whole-project ZIP and stage release files
+        env:
+          VERSION: ${{ steps.payload.outputs.version }}
+          DESKTOP_REF: ${{ steps.payload.outputs.desktop_ref }}
+          MATCHED_RUN_ID: ${{ steps.admit.outputs.run_id }}
+          MATCHED_ATTEMPT: ${{ steps.admit.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          rm -rf work/promote
+          mkdir -p work/promote/public
+
+          python3 scripts/release/project_zip.py \
+            --sha "$GITHUB_SHA" \
+            --payload work/payload \
+            --out work/promote/public
+
+          msi="StudentApp-${VERSION}-windows-x64.msi"
+          rpm="studentapp-${VERSION}-1.x86_64.rpm"
+          cp "work/payload/${msi}" "work/promote/public/${msi}"
+          cp "work/payload/${rpm}" "work/promote/public/${rpm}"
+
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          version = os.environ["VERSION"]
+          tag = f"v{version}"
+          desktop_ref = os.environ["DESKTOP_REF"]
+          run_id = os.environ["MATCHED_RUN_ID"]
+          attempt = os.environ["MATCHED_ATTEMPT"]
+
+          payload_dir = Path("work/payload")
+          promote_dir = Path("work/promote")
+          public_dir = promote_dir / "public"
+
+          msi_name = f"StudentApp-{version}-windows-x64.msi"
+          rpm_name = f"studentapp-{version}-1.x86_64.rpm"
+          zip_name = f"student-performance-tracker-{version}.zip"
+          expected_names = [msi_name, rpm_name, zip_name]
+
+          actual_names = sorted(p.name for p in public_dir.iterdir())
+          if actual_names != sorted(expected_names) or any(not (public_dir / n).is_file() for n in actual_names):
+              sys.exit(f"Unexpected public directory contents: got {actual_names}, expected {sorted(expected_names)}")
+
+          receipt = json.loads((payload_dir / "build.json").read_text(encoding="utf-8"))
+          ghcr_sums: dict[str, str] = {}
+          for line in (payload_dir / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              digest_hex, fname = line.split("  ", 1)
+              ghcr_sums[fname] = f"sha256:{digest_hex}"
+
+          assets_map: dict[str, str] = {}
+          sizes_map: dict[str, int] = {}
+          for name in expected_names:
+              path = public_dir / name
+              size = path.stat().st_size
+              if size <= 0:
+                  sys.exit(f"Staged public asset is empty: {name}")
+              with path.open("rb") as fh:
+                  digest = "sha256:" + hashlib.file_digest(fh, "sha256").hexdigest()
+              assets_map[name] = digest
+              sizes_map[name] = size
+
+          for native_name in (msi_name, rpm_name):
+              if assets_map[native_name] != ghcr_sums.get(native_name):
+                  sys.exit(
+                      f"Staged {native_name} hash {assets_map[native_name]} does not match "
+                      f"GHCR SHA256SUMS.txt {ghcr_sums.get(native_name)}"
+                  )
+
+          target = {
+              "tag": tag,
+              "sha": sha,
+              "desktop": desktop_ref,
+              "assets": assets_map,
+          }
+          (promote_dir / "target.json").write_text(
+              json.dumps(target, indent=2) + "\n",
+              encoding="utf-8",
+          )
+
+          base_dl = f"https://github.com/{repo}/releases/download/{tag}"
+          readme_url = f"https://github.com/{repo}/blob/{sha}/README.md"
+          ci_run_url = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}"
+          marker = f"<!-- student-performance-tracker sha={sha} desktop={desktop_ref} -->"
+
+          notes = "\n".join([
+              marker,
+              "",
+              f"## Student Performance Tracker {tag}",
+              "",
+              "### Downloads",
+              "",
+              f"- **Windows x64 installer (MSI):** [{msi_name}]({base_dl}/{msi_name}) ({sizes_map[msi_name]} bytes)",
+              f"- **Fedora Linux x86_64 package (RPM):** [{rpm_name}]({base_dl}/{rpm_name}) ({sizes_map[rpm_name]} bytes)",
+              f"- **Whole-project archive (ZIP):** [{zip_name}]({base_dl}/{zip_name}) ({sizes_map[zip_name]} bytes)",
+              "",
+              "### Installation",
+              "",
+              "- **Windows x64 (MSI):** Double-click the downloaded `.msi` installer and open **StudentApp** from the Start Menu.",
+              f"- **Fedora Linux x86_64 (RPM):** Run `sudo dnf install ./{rpm_name}` and open **StudentApp** from your application menu.",
+              "- **Whole-project ZIP:** Extract the archive and start the matching backend from the extracted project root:",
+              "  ```bash",
+              "  docker compose -p student-performance-tracker -f distribution/compose.yaml up -d",
+              "  ```",
+              f"- For standalone MSI/RPM backend startup and shutdown commands, see [README.md]({readme_url}).",
+              "",
+              "### SHA-256 Checksums",
+              "",
+              "```text",
+              f"{assets_map[msi_name].split(':', 1)[1]}  {msi_name}",
+              f"{assets_map[rpm_name].split(':', 1)[1]}  {rpm_name}",
+              f"{assets_map[zip_name].split(':', 1)[1]}  {zip_name}",
+              "```",
+              "",
+              "### Build Provenance",
+              "",
+              f"- **Commit:** `{sha}`",
+              f"- **Verified `main` CI run:** {ci_run_url}",
+              f"- **Desktop OCI package:** `{desktop_ref}`",
+              f"- **Model image:** `{receipt['model_image']}`",
+              f"- **Study service image:** `{receipt['service_image']}`",
+              "",
+          ])
+          (promote_dir / "notes.md").write_text(notes, encoding="utf-8")
+
+          print("Staged release assets:")
+          for name in expected_names:
+              print(f"  {name}: {sizes_map[name]} bytes, {assets_map[name]}")
+          PY
+
+      - name: Upload staged release files artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-files-${{ github.run_id }}
+          path: work/promote
+          overwrite: true
+          retention-days: 90
+          if-no-files-found: error
+
