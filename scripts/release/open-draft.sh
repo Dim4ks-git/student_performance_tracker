@@ -194,7 +194,13 @@ if [ "$status_line" = "ABSENT" ]; then
     --notes-file "$notes_md" >&2; then
     echo "gh release create returned non-zero; rereading releases to check final state" >&2
   fi
-  status_line="$(lookup_release)"
+  for _attempt in 1 2 3 4 5; do
+    status_line="$(lookup_release)"
+    if [[ "$status_line" == FOUND:* ]]; then
+      break
+    fi
+    sleep 2
+  done
 fi
 
 if [[ "$status_line" != FOUND:* ]]; then
